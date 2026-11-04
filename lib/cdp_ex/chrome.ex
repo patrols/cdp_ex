@@ -77,6 +77,9 @@ defmodule CDPEx.Chrome do
   # Fresh names to try when a temp profile dir already exists (see create_temp_profile_dir/2).
   @temp_dir_attempts 10
 
+  # The file in a temp profile dir that names its creator (see owner_id/0).
+  @owner_marker ".cdp_ex_owner"
+
   # How often to poll the DevToolsActivePort file while waiting for readiness, so
   # a fast-ready Chrome returns promptly and @launch_timeout acts as a ceiling.
   @devtools_poll_interval 150
@@ -406,27 +409,55 @@ defmodule CDPEx.Chrome do
     dir = Path.join(tmp, next_name.())
 
     case File.mkdir(dir) do
-      :ok -> {:ok, dir, true}
-      {:error, :eexist} -> create_temp_profile_dir(tmp, next_name, attempts - 1)
-      {:error, posix} -> {:error, {:launch_failed, {:user_data_dir, posix}}}
+      :ok ->
+        # Best-effort: a dir without the marker is never swept, which is safe.
+        _ = File.write(Path.join(dir, @owner_marker), owner_id())
+        {:ok, dir, true}
+
+      {:error, :eexist} ->
+        create_temp_profile_dir(tmp, next_name, attempts - 1)
+
+      {:error, posix} ->
+        {:error, {:launch_failed, {:user_data_dir, posix}}}
     end
   end
 
   defp temp_profile_name, do: "cdp_ex-#{System.pid()}-#{System.unique_integer([:positive])}"
 
   @doc false
+  # Who created a temp profile dir, as far as `kill -0` can see: host name and pid
+  # namespace. VMs sharing a temp dir across containers or hosts can't judge each
+  # other's pids, so the sweep only trusts a marker equal to its own. Without /proc
+  # (macOS) the namespace is "none".
+  @spec owner_id() :: String.t()
+  def owner_id do
+    {:ok, host} = :inet.gethostname()
+
+    pidns =
+      case File.read_link("/proc/self/ns/pid") do
+        {:ok, ns} -> ns
+        {:error, _} -> "none"
+      end
+
+    "#{host}\n#{pidns}\n"
+  end
+
+  @doc false
   # Removes the temp profile dirs under `tmp` left by VMs that died without running
   # `terminate/2` (`kill -9`, the OOM killer): the watchdog kills their Chrome, but
   # nothing removes the dir. A dir is removed only if its name is exactly
   # `cdp_ex-<os_pid>-<n>` (see temp_profile_name/0), it is a real dir (not a
-  # symlink), and `kill -0` says no process `<os_pid>` exists. A live pid, this
-  # VM's own, or any doubt (`kill` missing, `EPERM`, Windows) keeps the dir. If the
-  # OS has reused a dead VM's pid, its dir is kept too: safe, but incomplete.
+  # symlink), `kill -0` says no process `<os_pid>` exists, and its owner marker
+  # (see owner_id/0) says it was made on this host in this pid namespace, where that
+  # `kill -0` means something. A live pid, this VM's own, a missing or foreign marker,
+  # or any doubt (`kill` missing, `EPERM`, Windows) keeps the dir. If the OS has reused
+  # a dead VM's pid, its dir is kept too: safe, but incomplete. `owner` is injectable
+  # for tests.
   #
   # Best-effort: always returns `:ok`, so a dir that can't be listed or removed
   # never fails the launch.
-  @spec sweep_stale_profile_dirs(String.t()) :: :ok
-  def sweep_stale_profile_dirs(tmp) do
+  @spec sweep_stale_profile_dirs(String.t(), String.t()) :: :ok
+  def sweep_stale_profile_dirs(tmp, owner \\ owner_id()) do
     _ =
       with false <- match?({:win32, _}, :os.type()),
            {:ok, names} <- File.ls(tmp) do
@@ -435,7 +466,7 @@ defmodule CDPEx.Chrome do
         names
         |> Enum.flat_map(&stale_candidate(&1, own))
         |> Enum.group_by(fn {pid, _name} -> pid end, fn {_pid, name} -> name end)
-        |> Enum.each(fn {pid, pid_names} -> remove_if_gone(tmp, pid, pid_names) end)
+        |> Enum.each(fn {pid, pid_names} -> remove_if_gone(tmp, pid, pid_names, owner) end)
       end
 
     :ok
@@ -451,17 +482,18 @@ defmodule CDPEx.Chrome do
     end
   end
 
-  defp remove_if_gone(tmp, pid, names) do
-    if os_pid_gone?(pid), do: Enum.each(names, &remove_stale_dir(tmp, &1)), else: :ok
+  defp remove_if_gone(tmp, pid, names, owner) do
+    if os_pid_gone?(pid), do: Enum.each(names, &remove_stale_dir(tmp, &1, owner)), else: :ok
   end
 
-  defp remove_stale_dir(tmp, name) do
+  defp remove_stale_dir(tmp, name, owner) do
     dir = Path.join(tmp, name)
 
-    case File.lstat(dir) do
-      {:ok, %File.Stat{type: :directory}} -> _ = File.rm_rf(dir)
-      _ -> :ok
-    end
+    _ =
+      with {:ok, %File.Stat{type: :directory}} <- File.lstat(dir),
+           {:ok, ^owner} <- File.read(Path.join(dir, @owner_marker)) do
+        File.rm_rf(dir)
+      end
 
     :ok
   end
