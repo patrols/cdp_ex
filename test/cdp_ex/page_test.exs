@@ -2272,6 +2272,31 @@ defmodule CDPEx.PageTest do
       eventually(fn -> waiter_count(conn) == 0 end)
     end
 
+    test "a caller killed while the trigger runs has its wait dropped before :timeout (#132)",
+         %{page: page, conn: conn, fake: fake} do
+      test = self()
+
+      caller =
+        spawn(fn ->
+          Page.wait_for_response(page, "/api",
+            trigger: fn ->
+              send(test, :triggered)
+              Process.sleep(:infinity)
+            end,
+            timeout: 30_000
+          )
+        end)
+
+      answer_network_enable(fake)
+      assert_receive :triggered, 2_000
+      assert waiter_count(conn) == 1
+
+      Process.exit(caller, :kill)
+
+      eventually(fn -> waiter_count(conn) == 0 end)
+      assert :sys.get_state(conn).waiter_monitors == %{}
+    end
+
     test "an exit in the trigger propagates", %{page: page, fake: fake} do
       task =
         Task.async(fn ->
