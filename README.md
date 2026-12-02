@@ -65,10 +65,13 @@ def deps do
 end
 ```
 
-You also need Chrome or Chromium installed. CDPEx finds it via, in order: the
-`:chrome_binary` option, `CDP_EX_CHROME_BINARY`, `CHROME_BINARY`, then an OS default.
-For reproducible setups, point it at a
+To launch Chrome locally, install Chrome or Chromium. CDPEx looks for it in
+this order: the `:chrome_binary` option, `CDP_EX_CHROME_BINARY`, `CHROME_BINARY`,
+then an OS default. For reproducible setups, point it at a
 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) binary.
+
+For a connecting client, a local Chrome installation is optional. See
+[Connecting to an existing Chrome](#connecting-to-an-existing-chrome).
 
 > #### Sandbox {: .warning}
 >
@@ -182,6 +185,29 @@ the OS trust store — pass `:cacertfile` for a private CA, or `insecure: true` 
 skip verification. Raise `:discovery_timeout` (default `5_000` ms) for a slow
 remote `/json/version`. `with_page([connect: "http://localhost:9222"], fun)` is the
 one-shot form.
+
+For a hosted browser, set `BROWSER_CDP_URL` to the complete `wss://` URL the
+provider supplies. For example, the [Cloudbrowser connection
+guide](https://cloudbrowser.tv/docs/connections) shows how to get one. Keep
+credential-bearing endpoints out of source code and logs. This smoke check
+opens a page without making an external HTTP request:
+
+```elixir
+endpoint = System.fetch_env!("BROWSER_CDP_URL")
+fixture = "data:text/html,%3Ctitle%3ERemote%20Chrome%20smoke%20test%3C/title%3E"
+
+result =
+  CDPEx.with_page([connect: endpoint], fn page ->
+    with {:ok, page} <- CDPEx.Page.navigate(page, fixture, wait_until: :load) do
+      CDPEx.Page.evaluate(page, "document.title")
+    end
+  end)
+
+case result do
+  {:ok, "Remote Chrome smoke test"} -> IO.puts("Remote Chrome smoke test passed")
+  _ -> raise "Remote Chrome smoke test failed"
+end
+```
 
 > **`http(s)://` discovery is IP/localhost only.** Chrome's DevTools HTTP endpoint
 > returns **403** for a non-IP/non-`localhost` `Host` (DNS-rebinding protection), so
