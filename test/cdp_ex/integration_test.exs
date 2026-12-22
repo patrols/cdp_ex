@@ -1340,8 +1340,8 @@ defmodule CDPEx.IntegrationTest do
 
       log =
         capture_log(fn ->
-          crash(fetch)
-          crash(browser)
+          crash_genserver(fetch)
+          crash_genserver(browser)
         end)
 
       assert log =~ "CDPEx.Fetch"
@@ -1366,7 +1366,7 @@ defmodule CDPEx.IntegrationTest do
         refute_secrets(:sys.get_state(pid), [user, pass])
       end
 
-      log = capture_log(fn -> crash(fetch) end)
+      log = capture_log(fn -> crash_genserver(fetch) end)
       assert log =~ "CDPEx.Fetch"
       refute_secrets(log, [user, pass])
     end
@@ -1394,7 +1394,7 @@ defmodule CDPEx.IntegrationTest do
     end
 
     # An unhandled call crashes the GenServer, so its state lands in the crash report.
-    defp crash(pid) do
+    defp crash_genserver(pid) do
       ref = Process.monitor(pid)
       catch_exit(GenServer.call(pid, :not_a_request))
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
