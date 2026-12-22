@@ -6,9 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The process that watches a navigation wait is labelled `{:cdp_page_helper, :target_watch, target_id}` (was `:detach_watch`) and now runs for `:dedicated` pages too, to catch a renderer crash (#156).
+
 ### Fixed
 - A CDP frame whose JSON carries a lone UTF-16 surrogate escape (e.g. page JS slicing an emoji in half, then `Page.html/2` or `Page.evaluate/3`) is no longer dropped, leaving its caller to wait out the whole timeout: each lone surrogate becomes U+FFFD and the frame is decoded again. Ported from someson/cdp_ex (#156).
 - A trusted `Page.click/3` or `Page.click_text/3` on a page with CSS `scroll-behavior: smooth` clicked where the target was before the scroll (often off screen) and still returned `:ok`. The target is now scrolled into view instantly, including inside a smooth-scrolling container. Ported from someson/cdp_ex (#156).
+- A page whose renderer crashed (out of memory, `chrome://crash`) left every call on it, and a `navigate/3` or `wait_for_navigation/2` in flight, waiting out its full timeout. On `Inspector.targetCrashed` the page's in-flight calls, `CDPEx.Connection.await_event/4` waiters and navigation waits now return `{:error, :target_crashed}` at once, and so does every later call until `Page.navigate`/`Page.reload` brings up a new renderer. `:target_crashed` joins `t:CDPEx.error_reason/0` and classifies as `:transient`. Ported from someson/cdp_ex (#156).
 
 ## [0.14.0] - 2026-10-22
 
@@ -51,7 +55,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `CDPEx.stop/1`, `Pool.stop/1` and `Connection.close/1` are `:ok` on a process that is already gone, and log a warning when it stopped with anything other than a clean or already-gone reason.
   - The relay behind `Page.authenticate/4` is labelled `{:cdp_authenticate, target_id}`.
 - An invalid launch option (e.g. `extra_args: [123]`, `window_size: {0, 600}`, `headless: nil`) raises `ArgumentError` in the caller of `CDPEx.launch/1`, `with_page/3`, `Browser.start_link/1`, `Pool.start_link/1` and `Chrome.launch/1`. It used to raise inside the browser process during startup, which killed a caller that doesn't trap exits; `with_page/3` returned it as `{:error, {%ArgumentError{}, stacktrace}}` instead, so match on the raise now. Under a `:deadline`, `launch_timeout: nil` or `:infinity` used to be replaced by the deadline and now raises too (#127).
-- A `transport: :session` page whose target closed or detached no longer leaves its calls and waits running to their own timeouts. Calls fail with the new `{:error, {:session_closed, session_id}}` (classified `:transient`, like a dedicated page's `:noproc`): one in flight when the session detaches fails at once, and a later one fails on Chrome's "session not found" reply, which used to be dropped because it carries no `sessionId`. `navigate/3`, `wait_for_navigation/2`, `wait_for_network_idle/2`, `wait_for_response/3` and session-scoped `Connection.await_event/4` waiters end with the same error on the detach, and `wait_for_selector/3`, `wait_for_function/3` and `click/3 :wait` stop retrying. `with_page/3`'s `:deadline` (and `CDPEx.Pool.with_page/3`'s) now returns near the deadline on session pages too. A `Connection.subscribe/4` to `"Target.detachedFromTarget"` (or `:all`) scoped to a session now also receives that session's own detach (#123).
+- A `transport: :session` page whose target closed or detached no longer leaves its calls and waits running to their own timeouts. Calls fail with the new `{:error, {:session_closed, session_id}}` (classified `:transient`, like a dedicated page's `:noproc`): one in flight when the session detaches fails at once, and a later one fails on Chrome's "session not found" reply, which used to be dropped because it carries no `sessionId`. `navigate/3`, `wait_for_navigation/2`, `wait_for_network_idle/2`, `wait_for_response/3` and session-scoped `CDPEx.Connection.await_event/4` waiters end with the same error on the detach, and `wait_for_selector/3`, `wait_for_function/3` and `click/3 :wait` stop retrying. `with_page/3`'s `:deadline` (and `CDPEx.Pool.with_page/3`'s) now returns near the deadline on session pages too. A `Connection.subscribe/4` to `"Target.detachedFromTarget"` (or `:all`) scoped to a session now also receives that session's own detach (#123).
 
 ## [0.11.0] - 2026-10-21
 

@@ -47,6 +47,7 @@ defmodule CDPEx.FixtureServer do
     # Read the full request headers (they may arrive across TCP segments) so the
     # header reflection and auth check are deterministic, then respond.
     request = HttpFixture.recv_request(socket)
+    if request_path(request) == "/stall", do: Process.sleep(15_000)
     _ = :gen_tcp.send(socket, respond(request, json_version))
     :gen_tcp.close(socket)
   end
@@ -65,6 +66,8 @@ defmodule CDPEx.FixtureServer do
   #   /data       — a tiny XHR/fetch target (the #fetch-btn calls it), for the
   #     wait_for_response/3 and wait_for_network_idle/2 paths.
   #   /interact   — the click :wait / click_text/3 / scroll/3 page (interact_page/0).
+  #   /slow-load  — a page whose `load` waits on /stall, which answers after 15s (see
+  #     serve/2), so a navigate wait is still running when a test crashes the renderer.
   #   anything else serves the page.
   defp respond(request, json_version) do
     path = request_path(request)
@@ -102,6 +105,10 @@ defmodule CDPEx.FixtureServer do
   end
 
   defp page_body("/interact" <> rest, _request), do: interact_page(rest =~ "smooth")
+
+  defp page_body("/slow-load" <> _rest, _request),
+    do: ~s(<!doctype html><html><body><img src="/stall"></body></html>)
+
   defp page_body(_path, request), do: render(request)
 
   @json_ct ["Content-Type: application/json"]

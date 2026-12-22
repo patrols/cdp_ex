@@ -1732,6 +1732,71 @@ defmodule CDPEx.IntegrationTest do
     end
   end
 
+  describe "a crashed renderer" do
+    for transport <- [:dedicated, :session] do
+      test "fails the page's calls with :target_crashed until it is navigated (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        hung =
+          Task.async(fn ->
+            Page.evaluate(page, "new Promise(() => {})", await_promise: true, timeout: 20_000)
+          end)
+
+        Process.sleep(200)
+        crash(page)
+        assert {:error, :target_crashed} = Task.await(hung, 5_000)
+
+        {elapsed_us, result} = :timer.tc(fn -> Page.evaluate(page, "1", timeout: 10_000) end)
+        assert result == {:error, :target_crashed}
+        assert elapsed_us < 1_000_000
+
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+        assert {:ok, 2} = Page.evaluate(page, "1 + 1")
+      end
+
+      test "navigate/3 cut by a crash returns :target_crashed, not {:ok, page} at the timeout (#{transport})",
+           %{fixture: fixture} do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        for opts <- [[], [response: true]] do
+          nav =
+            Task.async(fn ->
+              :timer.tc(fn ->
+                Page.navigate(
+                  page,
+                  fixture <> "slow-load",
+                  [wait_until: :load, timeout: 12_000] ++ opts
+                )
+              end)
+            end)
+
+          Process.sleep(1_000)
+          crash(page)
+
+          {elapsed_us, result} = Task.await(nav, 15_000)
+          assert result == {:error, :target_crashed}
+          assert elapsed_us < 5_000_000
+          assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+        end
+      end
+    end
+
+    # Fire and forget: the call's own outcome is part of the crash under test.
+    defp crash(page) do
+      spawn(fn ->
+        Connection.call(page.conn, "Page.crash", %{}, 5_000, session_id: page.session_id)
+      end)
+    end
+  end
+
   describe "with_page exit trapping" do
     # The timer is armed inside fun, so it fires while fun runs whatever the launch took.
     test "a foreign exit signal terminates a non-trapping caller once Chrome is reaped" do

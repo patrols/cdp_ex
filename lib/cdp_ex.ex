@@ -81,7 +81,8 @@ defmodule CDPEx do
   method, an exit status, a stderr/contents excerpt) are open and may gain detail.
 
   The only bare, context-free reasons are `:noproc`, the high-level `:timeout`,
-  `:deadline_exceeded` (`with_page/3`'s `:deadline`), `:unknown_page`,
+  `:deadline_exceeded` (`with_page/3`'s `:deadline`), `:target_crashed` (the page's
+  renderer crashed; see `CDPEx.Page`), `:unknown_page`,
   `:already_authenticated`, and `:already_intercepting` —
   self-describing control-flow outcomes with no payload to carry, the way GenServer
   uses `:noproc`. Validation failures that *do* have offending data to surface are
@@ -181,7 +182,8 @@ defmodule CDPEx do
     * `:transient` — environmental or timing failures: the connection dropped or
       couldn't be established (`{:ws_closed, _}`, `{:ws_connect, _}`, `{:ws_upgrade, _}`,
       `:noproc`), a `:session` page's target closed or detached (`{:session_closed, _}`,
-      the session-transport counterpart of a dedicated page's `:noproc`), a wait or call
+      the session-transport counterpart of a dedicated page's `:noproc`), the page's
+      renderer crashed (`:target_crashed`, often out of memory), a wait or call
       timed out (`:timeout`, `{:timeout, _}`, `:deadline_exceeded`), Chrome died
       or was slow to start (`{:chrome_exited, _, _}`, `{:debug_url_not_found, _}`,
       `{:devtools_file_malformed, _}`), an internal capture/idle helper crashed
@@ -222,6 +224,7 @@ defmodule CDPEx do
   def classify_error({:ws_upgrade, _}), do: :transient
   def classify_error(:noproc), do: :transient
   def classify_error({:session_closed, _}), do: :transient
+  def classify_error(:target_crashed), do: :transient
   def classify_error(:timeout), do: :transient
   def classify_error({:timeout, _}), do: :transient
   def classify_error(:deadline_exceeded), do: :transient

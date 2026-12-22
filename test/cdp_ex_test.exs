@@ -28,6 +28,7 @@ defmodule CDPExTest do
       {:ws_upgrade, :upgrade_timeout},
       :noproc,
       {:session_closed, "4C1F0E5A2B7D9E3F"},
+      :target_crashed,
       :timeout,
       {:timeout, "Page.navigate"},
       {:timeout, :await_event},

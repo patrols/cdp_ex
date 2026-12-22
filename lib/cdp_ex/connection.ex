@@ -33,6 +33,8 @@ defmodule CDPEx.Connection do
   # crdtp's SESSION_NOT_FOUND dispatch code. Chrome returns it only for a sessionId it
   # doesn't know, so on a call that carried one it means that session has detached.
   @session_not_found -32_001
+  # The calls that bring a crashed renderer back (see handle_call/3).
+  @recovering_methods ["Page.navigate", "Page.reload"]
 
   defstruct [
     :conn,
@@ -51,6 +53,9 @@ defmodule CDPEx.Connection do
     all_subscribers: %{},
     monitors: %{},
     waiters: [],
+    # Session ids (nil on a page's own connection) whose renderer crashed and that
+    # have not been navigated since (see fail_crashed_session/3).
+    crashed: %{},
     ws_send_error: nil
   ]
 
@@ -82,6 +87,7 @@ defmodule CDPEx.Connection do
           | {:ws_closed, term()}
           | :noproc
           | {:session_closed, String.t()}
+          | :target_crashed
           | {:invalid_args, term()}
 
   @doc """
@@ -100,6 +106,11 @@ defmodule CDPEx.Connection do
   in flight when the connection sees `Target.detachedFromTarget` for it fails
   then, and a later one fails on Chrome's "session not found" reply rather than
   waiting out `timeout`.
+
+  When Chrome reports `Inspector.targetCrashed` for a session (or, on a page's own
+  connection, for the page), its calls in flight and its `await_event/4` waiters
+  return `{:error, :target_crashed}`, and so does every later call on it except
+  `Page.navigate` and `Page.reload`, which bring up a new renderer and end that state.
   """
   @spec call(GenServer.server(), String.t(), map(), timeout(), keyword()) ::
           {:ok, map()} | {:error, call_error()}
@@ -180,7 +191,8 @@ defmodule CDPEx.Connection do
   Pass `opts` with `session_id: sid` to only match events from that session. Such
   a waiter returns `{:error, {:session_closed, sid}}` if the session detaches while
   it waits; one registered after the detach has nothing to end it and times out
-  (a `call/5` on the session first will tell you it is gone).
+  (a `call/5` on the session first will tell you it is gone). A waiter whose
+  renderer crashes returns `{:error, :target_crashed}` (see `call/5`).
 
   Keep `matcher` fast and side-effect-free: it runs inside the connection process
   for each candidate event, so a slow or blocking matcher stalls the socket — and,
@@ -192,7 +204,8 @@ defmodule CDPEx.Connection do
              {:timeout, :await_event}
              | :noproc
              | {:ws_closed, term()}
-             | {:session_closed, String.t()}}
+             | {:session_closed, String.t()}
+             | :target_crashed}
   def await_event(conn, matcher, timeout \\ @default_call_timeout, opts \\ [])
       when is_function(matcher, 1) do
     session_id = Keyword.get(opts, :session_id)
@@ -355,8 +368,16 @@ defmodule CDPEx.Connection do
   end
 
   @impl true
+  # Chrome queues a call to a crashed renderer until a new document replaces it, so it
+  # would only time out: fail it at once, except a navigation, which brings it back.
+  def handle_call({:cdp_call, method, _params, _timeout, session_id}, _from, state)
+      when method not in @recovering_methods and is_map_key(state.crashed, session_id) do
+    {:reply, {:error, :target_crashed}, state}
+  end
+
   def handle_call({:cdp_call, method, params, timeout, session_id}, from, state) do
     id = state.next_id
+    state = %{state | crashed: Map.delete(state.crashed, session_id)}
 
     case encode(method, params, id, session_id) do
       {:ok, payload} -> send_call(payload, method, timeout, session_id, from, state)
@@ -575,6 +596,7 @@ defmodule CDPEx.Connection do
   defp dispatch_event(method, session_id, params, state) do
     state
     |> fail_detached_session(method, params)
+    |> fail_crashed_session(method, session_id)
     |> notify_waiters(session_id, params)
     |> notify_subscribers(method, session_id, params)
   end
@@ -584,7 +606,22 @@ defmodule CDPEx.Connection do
   # leave them to their own timeouts.
   defp fail_detached_session(state, "Target.detachedFromTarget", %{"sessionId" => sid})
        when is_binary(sid) do
-    reason = {:error, {:session_closed, sid}}
+    state = %{state | crashed: Map.delete(state.crashed, sid)}
+    fail_session(state, sid, {:error, {:session_closed, sid}})
+  end
+
+  defp fail_detached_session(state, _method, _params), do: state
+
+  # Likewise a crashed renderer: nothing in flight on it is answered and no event a
+  # waiter is parked for comes until a navigation brings up a new one.
+  defp fail_crashed_session(state, "Inspector.targetCrashed", sid) do
+    state = %{state | crashed: Map.put(state.crashed, sid, true)}
+    fail_session(state, sid, {:error, :target_crashed})
+  end
+
+  defp fail_crashed_session(state, _method, _sid), do: state
+
+  defp fail_session(state, sid, reason) do
     {gone, pending} = Map.split_with(state.pending, fn {_id, entry} -> elem(entry, 3) == sid end)
     {dead, waiters} = Enum.split_with(state.waiters, fn waiter -> elem(waiter, 1) == sid end)
 
@@ -600,8 +637,6 @@ defmodule CDPEx.Connection do
 
     %{state | pending: pending, waiters: waiters}
   end
-
-  defp fail_detached_session(state, _method, _params), do: state
 
   defp notify_waiters(state, event_session_id, params) do
     {matched, kept} =

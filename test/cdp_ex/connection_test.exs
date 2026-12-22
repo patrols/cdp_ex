@@ -193,6 +193,110 @@ defmodule CDPEx.ConnectionTest do
     assert {:ok, %{"who" => "B"}} = Task.await(b)
   end
 
+  describe "a crashed target" do
+    test "Inspector.targetCrashed fails that session's in-flight calls and waiters only", %{
+      conn: conn,
+      fake: fake
+    } do
+      gone =
+        Task.async(fn ->
+          Connection.call(conn, "Runtime.evaluate", %{}, 5_000, session_id: "S1")
+        end)
+
+      kept =
+        Task.async(fn ->
+          Connection.call(conn, "Runtime.evaluate", %{}, 5_000, session_id: "S2")
+        end)
+
+      ids =
+        for _ <- 1..2, into: %{} do
+          assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "sessionId" => sid}}, 2_000
+          {sid, id}
+        end
+
+      registered = waiter_count(conn)
+
+      waiter =
+        Task.async(fn ->
+          Connection.await_event(conn, fn _ -> false end, 5_000, session_id: "S1")
+        end)
+
+      await_waiter(conn, registered)
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+
+      assert {:error, :target_crashed} = Task.await(gone, 1_000)
+      assert {:error, :target_crashed} = Task.await(waiter, 1_000)
+
+      FakeCDP.send_text(fake, ~s({"id":#{ids["S2"]},"sessionId":"S2","result":{"who":"S2"}}))
+      assert {:ok, %{"who" => "S2"}} = Task.await(kept, 1_000)
+    end
+
+    test "a later call fails at once, unsent, until a navigation goes through", %{
+      conn: conn,
+      fake: fake
+    } do
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+      await_crashed(conn, "S1")
+
+      assert {:error, :target_crashed} =
+               Connection.call(conn, "Runtime.evaluate", %{}, 5_000, session_id: "S1")
+
+      refute_received {:fake_cdp_recv, ^fake, _}
+
+      nav =
+        Task.async(fn -> Connection.call(conn, "Page.navigate", %{}, 5_000, session_id: "S1") end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Page.navigate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{}}))
+      assert {:ok, _} = Task.await(nav, 1_000)
+
+      call =
+        Task.async(fn ->
+          Connection.call(conn, "Runtime.evaluate", %{}, 5_000, session_id: "S1")
+        end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Runtime.evaluate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{}}))
+      assert {:ok, _} = Task.await(call, 1_000)
+    end
+
+    test "Page.reload also goes through", %{conn: conn, fake: fake} do
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+      await_crashed(conn, "S1")
+
+      reload =
+        Task.async(fn -> Connection.call(conn, "Page.reload", %{}, 5_000, session_id: "S1") end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Page.reload"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{}}))
+      assert {:ok, _} = Task.await(reload, 1_000)
+      refute is_map_key(:sys.get_state(conn).crashed, "S1")
+    end
+
+    test "on a page's own connection the crash carries no session id", %{conn: conn, fake: fake} do
+      task = Task.async(fn -> Connection.call(conn, "Runtime.evaluate", %{}, 5_000) end)
+      assert_receive {:fake_cdp_recv, ^fake, %{"method" => "Runtime.evaluate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","params":{}}))
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
+      assert {:error, :target_crashed} = Connection.call(conn, "DOM.getDocument", %{}, 5_000)
+    end
+
+    test "a session that detaches is forgotten as crashed", %{conn: conn, fake: fake} do
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+      await_crashed(conn, "S1")
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Target.detachedFromTarget","params":{"sessionId":"S1","targetId":"T1"}})
+      )
+
+      assert eventually(fn -> :sys.get_state(conn).crashed == %{} end)
+    end
+
+    defp await_crashed(conn, sid),
+      do: assert(eventually(fn -> is_map_key(:sys.get_state(conn).crashed, sid) end))
+  end
+
   describe "a detached session (#121)" do
     test "Target.detachedFromTarget fails that session's in-flight calls and waiters only", %{
       conn: conn,
