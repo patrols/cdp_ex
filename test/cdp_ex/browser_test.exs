@@ -53,6 +53,26 @@ defmodule CDPEx.BrowserTest do
       assert {:error, {:invalid_proxy, _}} = Browser.start_link(proxy: "not a url")
     end
 
+    test "launch options that aren't a keyword list raise without echoing them" do
+      for opts <- [
+            %{proxy: "http://u:lo-s3cret@host:1"},
+            ["http://u:lo-s3cret@host:1"],
+            [{"proxy", "http://u:lo-s3cret@host:1"}]
+          ],
+          start <- [&Browser.start_link/1, &CDPEx.launch/1] do
+        report =
+          try do
+            start.(opts)
+            flunk("expected an ArgumentError")
+          rescue
+            error in ArgumentError -> Exception.format(:error, error, __STACKTRACE__)
+          end
+
+        assert report =~ "expected a keyword list"
+        refute report =~ "lo-s3cret"
+      end
+    end
+
     test "a charlist :proxy fails with {:invalid_proxy, _}, not a badarg echoing the URL" do
       assert {:error, {:invalid_proxy, {:unsupported, :list}}} =
                CDPEx.launch(proxy: ~c"http://user:supersecret@host:8080")

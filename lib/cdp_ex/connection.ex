@@ -388,11 +388,10 @@ defmodule CDPEx.Connection do
     end
   end
 
-  # A Fetch.continueWithAuth request carries the login. A crash report prints the request
-  # being handled (unwrapped) and any :sys debug log (wrapped in :"$gen_call"). Needs OTP
-  # 25+. Not covered: a request still queued in the mailbox, and the raw debug term
-  # :sys.get_status/1 returns ahead of the formatted status. GenServer declares
-  # format_status/1 only from Elixir 1.17.
+  # Deliberately narrow: masks only the secret-bearing call cdp_ex issues itself
+  # (Fetch.continueWithAuth), not callers' own (setExtraHTTPHeaders, setCookies...), in the
+  # handled request and :sys log (OTP 25+). Not a queued request, nor the raw debug term
+  # :sys.get_status/1 returns. GenServer declares format_status/1 only from Elixir 1.17.
   if {:format_status, 1} in GenServer.behaviour_info(:callbacks), do: @impl(true)
   @doc false
   def format_status(status) do

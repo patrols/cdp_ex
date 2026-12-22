@@ -77,8 +77,8 @@ defmodule CDPEx.Browser do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
+    validate_launch_opts!(opts)
     {gen_opts, launch_opts} = Keyword.split(opts, [:name])
-    validate_launch_opts!(launch_opts)
     GenServer.start_link(__MODULE__, launch_opts, gen_opts)
   end
 
@@ -87,12 +87,19 @@ defmodule CDPEx.Browser do
   @doc false
   @spec validate_launch_opts!(keyword()) :: :ok
   def validate_launch_opts!(opts) when is_list(opts) do
-    if Keyword.get(opts, :connect), do: :ok, else: Chrome.validate_opts!(opts)
+    cond do
+      not Keyword.keyword?(opts) -> invalid_launch_opts!("a list with non-keyword entries")
+      Keyword.get(opts, :connect) -> :ok
+      true -> Chrome.validate_opts!(opts)
+    end
   end
 
-  def validate_launch_opts!(opts) do
-    raise ArgumentError, "invalid launch options #{inspect(opts)} (expected a keyword list)"
-  end
+  def validate_launch_opts!(opts), do: invalid_launch_opts!("type #{Proxy.type_tag(opts)}")
+
+  # Only the type: the options may carry a :proxy password.
+  @spec invalid_launch_opts!(String.t()) :: no_return()
+  defp invalid_launch_opts!(got),
+    do: raise(ArgumentError, "invalid launch options (expected a keyword list, got #{got})")
 
   @doc false
   def child_spec(opts) do

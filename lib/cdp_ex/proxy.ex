@@ -97,11 +97,16 @@ defmodule CDPEx.Proxy do
     }
   end
 
-  defp type_tag(value) when is_atom(value), do: :atom
-  defp type_tag(value) when is_number(value), do: :number
-  defp type_tag(value) when is_tuple(value), do: :tuple
-  defp type_tag(value) when is_function(value), do: :function
-  defp type_tag(_value), do: :other
+  @doc false
+  # The kind of a value, for an error that must not echo it.
+  @spec type_tag(term()) :: :atom | :number | :tuple | :function | :map | :list | :other
+  def type_tag(value) when is_atom(value), do: :atom
+  def type_tag(value) when is_number(value), do: :number
+  def type_tag(value) when is_tuple(value), do: :tuple
+  def type_tag(value) when is_function(value), do: :function
+  def type_tag(value) when is_map(value), do: :map
+  def type_tag(value) when is_list(value), do: :list
+  def type_tag(_value), do: :other
 
   defp scheme(opts), do: Map.get(opts, :scheme, "http")
 

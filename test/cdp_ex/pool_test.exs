@@ -286,6 +286,16 @@ defmodule CDPEx.PoolTest do
     assert opts[:owner] == pool
   end
 
+  test "launch_opts that aren't a keyword list raise without echoing them" do
+    error =
+      assert_raise ArgumentError, fn ->
+        Pool.start_link(launch_opts: %{proxy: "http://u:pool-lo-s3cret@host:1"})
+      end
+
+    assert error.message =~ "expected a keyword list, got type map"
+    refute error.message =~ "pool-lo-s3cret"
+  end
+
   test "a :proxy in launch_opts stays out of the pool's state and crash report" do
     test = self()
     proxy = "http://pool-user:pool-s3cret@127.0.0.1:9"
