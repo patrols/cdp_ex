@@ -330,6 +330,17 @@ defmodule CDPEx.ConnectionTest do
       assert {:ok, %{"name" => "load"}} = Task.await(waiter, 1_000)
     end
 
+    test "crashed?/3 is false for a connection that doesn't answer" do
+      {:ok, server} = FakeCDP.start()
+      {:ok, conn} = Connection.start_link(server.url)
+      assert_receive {:fake_cdp_connected, _fake}, 2_000
+      Process.exit(conn, :kill)
+      assert_receive {:EXIT, ^conn, :killed}, 1_000
+
+      refute Connection.crashed?(conn, nil, 1_000)
+      refute Connection.crashed?(conn, "S1", 1_000)
+    end
+
     test "Inspector.targetReloadedAfterCrash ends the crashed state", %{conn: conn, fake: fake} do
       FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
       await_crashed(conn, "S1")

@@ -827,6 +827,69 @@ defmodule CDPEx.PageTest do
       FakeCDP.send_text(fake, @crash)
       assert {:error, :target_crashed} = Task.await(task, 1_000)
     end
+
+    test "wait_for_response/3 returns :target_crashed", %{page: page, conn: conn, fake: fake} do
+      task = Task.async(fn -> Page.wait_for_response(page, "/api", timeout: 5_000) end)
+      answer_network_enable(fake)
+      wait_until_waiting(conn)
+
+      FakeCDP.send_text(fake, @crash)
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
+    end
+
+    test "wait_for_response/3 :trigger returns a crash that came while the trigger ran", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      trigger = fn ->
+        FakeCDP.send_text(fake, @crash)
+        sync_dispatch(conn, fake)
+      end
+
+      task =
+        Task.async(fn -> Page.wait_for_response(page, "/api", trigger: trigger, timeout: 5_000) end)
+
+      answer_network_enable(fake)
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
+    end
+
+    test "wait_for_function/3 and wait_for_selector/3 stop polling on the crash", %{
+      page: page,
+      fake: fake
+    } do
+      waits = [
+        &Page.wait_for_function(&1, "window.ready", timeout: 5_000),
+        &Page.wait_for_selector(&1, "#late", timeout: 5_000)
+      ]
+
+      for wait <- waits do
+        task = Task.async(fn -> :timer.tc(fn -> wait.(page) end) end)
+
+        assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Runtime.evaluate"}},
+                       2_000
+
+        FakeCDP.send_text(
+          fake,
+          ~s({"id":#{id},"result":{"result":{"type":"boolean","value":false}}})
+        )
+
+        assert_receive {:fake_cdp_recv, ^fake, %{"method" => "Runtime.evaluate"}}, 2_000
+        FakeCDP.send_text(fake, @crash)
+
+        assert {elapsed_us, {:error, :target_crashed}} = Task.await(task, 2_000)
+        assert elapsed_us < 1_000_000
+
+        # Started after the crash: refused unsent, so no poll reaches Chrome.
+        {elapsed_us, result} = :timer.tc(fn -> wait.(page) end)
+        assert result == {:error, :target_crashed}
+        assert elapsed_us < 500_000
+        refute_received {:fake_cdp_recv, ^fake, %{"method" => "Runtime.evaluate"}}
+
+        FakeCDP.send_text(fake, ~s({"method":"Inspector.targetReloadedAfterCrash","params":{}}))
+        sync_dispatch(page.conn, fake)
+      end
+    end
   end
 
   describe "a :session page whose session detaches mid-wait (#121)" do

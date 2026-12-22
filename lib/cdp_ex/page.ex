@@ -18,8 +18,9 @@ defmodule CDPEx.Page do
   waiting on it included, return `{:error, :target_crashed}` at once, and so does
   every later call or wait until the page is navigated again: `navigate/3` (without
   `response: true`, whose `Network.enable` needs the crashed renderer) brings up a
-  new renderer, and the page works as before. Closing it and opening a fresh one
-  works too.
+  new renderer, and the page works as before. Navigate first, then reconfigure:
+  `set_user_agent/3`, `set_extra_headers/3` and the cookie calls are refused until
+  that navigation succeeds. Closing the page and opening a fresh one works too.
 
   ## Operations
 

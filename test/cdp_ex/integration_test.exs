@@ -1767,19 +1767,28 @@ defmodule CDPEx.IntegrationTest do
         {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
         assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
 
-        idle =
-          Task.async(fn ->
-            :timer.tc(fn -> Page.wait_for_network_idle(page, idle_time: 8_000, timeout: 10_000) end)
-          end)
+        during =
+          for wait <- [
+                &Page.wait_for_network_idle(&1, idle_time: 8_000, timeout: 10_000),
+                &Page.wait_for_selector(&1, "#never", timeout: 10_000),
+                &Page.wait_for_function(&1, "window.never", timeout: 10_000)
+              ] do
+            Task.async(fn -> :timer.tc(fn -> wait.(page) end) end)
+          end
 
         Process.sleep(500)
         crash(page)
-        assert {elapsed_us, {:error, :target_crashed}} = Task.await(idle, 12_000)
-        assert elapsed_us < 5_000_000
+
+        for task <- during do
+          assert {elapsed_us, {:error, :target_crashed}} = Task.await(task, 12_000)
+          assert elapsed_us < 5_000_000
+        end
 
         for wait <- [
               &Page.wait_for_navigation(&1, wait_until: :load, timeout: 3_000),
-              &Page.wait_for_network_idle(&1, idle_time: 2_500, timeout: 3_000)
+              &Page.wait_for_network_idle(&1, idle_time: 2_500, timeout: 3_000),
+              &Page.wait_for_selector(&1, "#never", timeout: 3_000),
+              &Page.wait_for_function(&1, "window.never", timeout: 3_000)
             ] do
           {elapsed_us, result} = :timer.tc(fn -> wait.(page) end)
           assert result == {:error, :target_crashed}
