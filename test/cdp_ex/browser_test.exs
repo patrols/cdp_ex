@@ -7,6 +7,7 @@ defmodule CDPEx.BrowserTest do
   alias CDPEx.Connection
   alias CDPEx.FakeCDP
   alias CDPEx.Page
+  alias CDPEx.Secret
 
   describe "new_page/2 transport validation" do
     test "an unsupported :transport returns a structured error instead of crashing" do
@@ -23,7 +24,7 @@ defmodule CDPEx.BrowserTest do
     test "a :session page is rejected when the browser has authenticated-proxy creds" do
       # An authenticated proxy auto-arms per-page Fetch, which only works on :dedicated
       # pages — the rejection fires before any I/O, so drive the callback directly.
-      state = %Browser{proxy_auth: %{username: "u", password: "p"}}
+      state = %Browser{proxy_auth: Secret.hide({"u", "p"})}
 
       assert {:reply, {:error, {:unsupported_transport, :session}}, ^state} =
                Browser.handle_call({:new_page, [transport: :session]}, {self(), make_ref()}, state)
@@ -50,6 +51,31 @@ defmodule CDPEx.BrowserTest do
       # so trap exits to observe the {:error, _} return rather than be killed.
       Process.flag(:trap_exit, true)
       assert {:error, {:invalid_proxy, _}} = Browser.start_link(proxy: "not a url")
+    end
+
+    test "launch options that aren't a keyword list raise without echoing them" do
+      for opts <- [
+            %{proxy: "http://u:lo-s3cret@host:1"},
+            ["http://u:lo-s3cret@host:1"],
+            [{"proxy", "http://u:lo-s3cret@host:1"}]
+          ],
+          start <- [&Browser.start_link/1, &CDPEx.launch/1] do
+        report =
+          try do
+            start.(opts)
+            flunk("expected an ArgumentError")
+          rescue
+            error in ArgumentError -> Exception.format(:error, error, __STACKTRACE__)
+          end
+
+        assert report =~ "expected a keyword list"
+        refute report =~ "lo-s3cret"
+      end
+    end
+
+    test "a charlist :proxy fails with {:invalid_proxy, _}, not a badarg echoing the URL" do
+      assert {:error, {:invalid_proxy, {:unsupported, :list}}} =
+               CDPEx.launch(proxy: ~c"http://user:supersecret@host:8080")
     end
 
     test "rejects :proxy combined with a full :args override (the flag would be dropped)" do
@@ -239,7 +265,7 @@ defmodule CDPEx.BrowserTest do
 
       assert {:reply, {:error, {:conflict, :intercepting}}, ^state} =
                Browser.handle_call(
-                 {:authenticate, page, [username: "u", password: "p"]},
+                 {:authenticate, page, [credentials: Secret.hide({"u", "p"})]},
                  {self(), make_ref()},
                  state
                )
@@ -358,7 +384,7 @@ defmodule CDPEx.BrowserTest do
         browser_conn: browser_conn,
         host: "127.0.0.1",
         port: server.port,
-        proxy_auth: %{username: "u", password: "p"}
+        proxy_auth: Secret.hide({"u", "p"})
       }
 
       log =

@@ -40,6 +40,7 @@ defmodule CDPEx.Pool do
   alias CDPEx.Browser
   alias CDPEx.Exits
   alias CDPEx.ProcessLabel
+  alias CDPEx.Secret
 
   require Logger
 
@@ -50,7 +51,10 @@ defmodule CDPEx.Pool do
 
   defstruct [
     :size,
+    # launch_opts minus :proxy, which may carry credentials
     :launch_opts,
+    # nil | CDPEx.Secret.t(proxy option)
+    :proxy,
     :start_fun,
     :task_sup,
     available: [],
@@ -184,11 +188,21 @@ defmodule CDPEx.Pool do
     # Owns the async browser-launch tasks (see start_one_launch/1). Linked to the pool, so
     # it — and any in-flight launches — go down with us.
     {:ok, task_sup} = Task.Supervisor.start_link()
+    launch_opts = Keyword.get(opts, :launch_opts, [])
+
+    {proxy, launch_opts} =
+      if Keyword.has_key?(launch_opts, :proxy) do
+        {proxy, launch_opts} = Keyword.pop(launch_opts, :proxy)
+        {Secret.hide(proxy), launch_opts}
+      else
+        {nil, launch_opts}
+      end
 
     {:ok,
      %__MODULE__{
        size: size,
-       launch_opts: Keyword.get(opts, :launch_opts, []),
+       launch_opts: launch_opts,
+       proxy: proxy,
        start_fun: Keyword.get(opts, :start_fun, &Browser.start_link/1),
        task_sup: task_sup
      }}
@@ -355,11 +369,16 @@ defmodule CDPEx.Pool do
     task =
       Task.Supervisor.async_nolink(state.task_sup, fn ->
         ProcessLabel.set({:cdp_pool_launch, pool})
-        launch(state.start_fun, state.launch_opts, pool)
+        launch(state.start_fun, launch_opts(state), pool)
       end)
 
     %{state | launching: Map.put(state.launching, task.ref, true)}
   end
+
+  defp launch_opts(%__MODULE__{proxy: nil, launch_opts: opts}), do: opts
+
+  defp launch_opts(%__MODULE__{proxy: proxy, launch_opts: opts}),
+    do: Keyword.put(opts, :proxy, proxy.())
 
   defp launch(start_fun, launch_opts, pool) do
     # Pass `owner: pool` so an adopted browser's owner-death self-reap targets the pool, not

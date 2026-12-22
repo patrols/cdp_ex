@@ -18,6 +18,7 @@ defmodule CDPEx.IntegrationTest do
   alias CDPEx.Page
   alias CDPEx.Pool
   alias CDPEx.ProxyAuthServer
+  alias CDPEx.Secret
 
   @moduletag :integration
   # Real Chrome launches are slower than the default 60s in aggregate.
@@ -1223,7 +1224,7 @@ defmodule CDPEx.IntegrationTest do
       # Arming B's page through A must refuse (mirrors close_page) rather than link a
       # handler to a connection A doesn't own.
       assert {:error, :unknown_page} =
-               Browser.authenticate(browser_a, page_b, username: "u", password: "p")
+               Browser.authenticate(browser_a, page_b, credentials: Secret.hide({"u", "p"}))
 
       # B's page is unharmed and still authenticates on its own browser.
       assert :ok = Page.authenticate(page_b, "cdpex", "secret")
@@ -1312,6 +1313,100 @@ defmodule CDPEx.IntegrationTest do
 
       assert {:error, {:navigate, _}} =
                Page.navigate(page, "http://proxied.test/", wait_until: :none)
+    end
+  end
+
+  describe "credentials stay out of process state and crash reports" do
+    test "proxy credentials: Browser and its pages' Fetch handlers" do
+      Process.flag(:trap_exit, true)
+      user = "leak-proxy-user"
+      pass = "leak-proxy-s3cret"
+      {:ok, %{port: proxy_port}} = ProxyAuthServer.start(username: user, password: pass)
+      {:ok, browser} = CDPEx.launch(proxy: "http://#{user}:#{pass}@127.0.0.1:#{proxy_port}")
+      on_exit(fn -> stop_quietly(browser) end)
+
+      {:ok, page} = CDPEx.new_page(browser)
+      assert {:ok, _} = Page.navigate(page, "http://proxied.test/")
+      assert {:ok, "Proxied"} = Page.text(page, "#greeting")
+
+      [fetch] = Map.values(:sys.get_state(browser).auths)
+
+      for pid <- [browser, fetch, page.conn] do
+        refute_secrets(:sys.get_status(pid), [user, pass])
+        refute_secrets(:sys.get_state(pid), [user, pass])
+      end
+
+      os_pid = chrome_os_pid(page)
+
+      log =
+        capture_log(fn ->
+          crash_genserver(fetch)
+          crash_genserver(browser)
+        end)
+
+      assert log =~ "CDPEx.Fetch"
+      assert log =~ "CDPEx.Browser"
+      refute_secrets(log, [user, pass])
+      assert eventually(fn -> not os_alive?(os_pid) end)
+    end
+
+    test "Page.authenticate/4 credentials: the page's Fetch handler" do
+      Process.flag(:trap_exit, true)
+      user = "leak-site-user"
+      pass = "leak-site-s3cret"
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+
+      {:ok, page} = CDPEx.new_page(browser)
+      assert :ok = Page.authenticate(page, user, pass)
+      [fetch] = Map.values(:sys.get_state(browser).auths)
+
+      for pid <- [browser, fetch] do
+        refute_secrets(:sys.get_status(pid), [user, pass])
+        refute_secrets(:sys.get_state(pid), [user, pass])
+      end
+
+      log = capture_log(fn -> crash_genserver(fetch) end)
+      assert log =~ "CDPEx.Fetch"
+      refute_secrets(log, [user, pass])
+    end
+
+    test "proxy credentials: a Pool's browsers navigate through the proxy, its state omits them" do
+      user = "leak-pool-user"
+      pass = "leak-pool-s3cret"
+      {:ok, %{port: proxy_port}} = ProxyAuthServer.start(username: user, password: pass)
+      proxy = "http://#{user}:#{pass}@127.0.0.1:#{proxy_port}"
+      {:ok, pool} = Pool.start_link(size: 1, launch_opts: [proxy: proxy])
+      on_exit(fn -> stop_pool_quietly(pool) end)
+
+      assert {:ok, "Proxied"} =
+               Pool.with_page(
+                 pool,
+                 fn page ->
+                   {:ok, _} = Page.navigate(page, "http://proxied.test/")
+                   Page.text(page, "#greeting")
+                 end,
+                 checkout_timeout: 30_000
+               )
+
+      refute_secrets(:sys.get_status(pool), [user, pass])
+      refute_secrets(:sys.get_state(pool), [user, pass])
+    end
+
+    # An unhandled call crashes the GenServer, so its state lands in the crash report.
+    defp crash_genserver(pid) do
+      ref = Process.monitor(pid)
+      catch_exit(GenServer.call(pid, :not_a_request))
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 10_000
+    end
+
+    defp refute_secrets(term, secrets) do
+      text =
+        if is_binary(term),
+          do: term,
+          else: inspect(term, limit: :infinity, printable_limit: :infinity)
+
+      for secret <- secrets, do: refute(text =~ secret, "#{inspect(secret)} leaked")
     end
   end
 

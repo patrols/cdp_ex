@@ -388,6 +388,38 @@ defmodule CDPEx.Connection do
     end
   end
 
+  # Deliberately narrow: masks only the secret-bearing call cdp_ex issues itself
+  # (Fetch.continueWithAuth), not callers' own (setExtraHTTPHeaders, setCookies...), in the
+  # handled request and :sys log (OTP 25+). Not a queued request, nor the raw debug term
+  # :sys.get_status/1 returns. GenServer declares format_status/1 only from Elixir 1.17.
+  if {:format_status, 1} in GenServer.behaviour_info(:callbacks), do: @impl(true)
+  @doc false
+  def format_status(status) do
+    status
+    |> update_present(:message, &redact_auth_call/1)
+    |> update_present(:log, fn
+      log when is_list(log) -> Enum.map(log, &redact_log_event/1)
+      other -> other
+    end)
+  end
+
+  defp update_present(map, key, fun) do
+    case map do
+      %{^key => value} -> %{map | key => fun.(value)}
+      _ -> map
+    end
+  end
+
+  defp redact_auth_call({:cdp_call, "Fetch.continueWithAuth", _params, timeout, sid}),
+    do: {:cdp_call, "Fetch.continueWithAuth", :redacted, timeout, sid}
+
+  defp redact_auth_call(request), do: request
+
+  defp redact_log_event({:in, {:"$gen_call", from, request}}),
+    do: {:in, {:"$gen_call", from, redact_auth_call(request)}}
+
+  defp redact_log_event(event), do: event
+
   @impl true
   def handle_call({:cdp_call, method, params, timeout, session_id}, from, state) do
     id = state.next_id

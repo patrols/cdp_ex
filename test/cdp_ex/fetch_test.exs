@@ -1,15 +1,16 @@
 defmodule CDPEx.FetchTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias CDPEx.Connection
   alias CDPEx.FakeCDP
   alias CDPEx.Fetch
-
-  @creds [username: "u", password: "p"]
+  alias CDPEx.Secret
 
   describe "auth_decision/5" do
     test "provides credentials for a matching challenge and records the attempt" do
-      {response, attempts} = Fetch.auth_decision(:any, %{}, "R1", %{"source" => "Server"}, @creds)
+      {response, attempts} = Fetch.auth_decision(:any, %{}, "R1", %{"source" => "Server"}, creds())
 
       assert response == %{
                "response" => "ProvideCredentials",
@@ -22,7 +23,7 @@ defmodule CDPEx.FetchTest do
 
     test "cancels on the second challenge for the same request (rejected credentials)" do
       {response, attempts} =
-        Fetch.auth_decision(:any, %{"R1" => 1}, "R1", %{"source" => "Server"}, @creds)
+        Fetch.auth_decision(:any, %{"R1" => 1}, "R1", %{"source" => "Server"}, creds())
 
       assert response == %{"response" => "CancelAuth"}
       refute Map.has_key?(attempts, "R1")
@@ -30,18 +31,18 @@ defmodule CDPEx.FetchTest do
 
     test "the :proxy filter answers only Proxy challenges" do
       assert {%{"response" => "Default"}, %{}} =
-               Fetch.auth_decision(:proxy, %{}, "R1", %{"source" => "Server"}, @creds)
+               Fetch.auth_decision(:proxy, %{}, "R1", %{"source" => "Server"}, creds())
 
       assert {%{"response" => "ProvideCredentials"}, %{"R1" => 1}} =
-               Fetch.auth_decision(:proxy, %{}, "R1", %{"source" => "Proxy"}, @creds)
+               Fetch.auth_decision(:proxy, %{}, "R1", %{"source" => "Proxy"}, creds())
     end
 
     test "the :server filter answers only Server challenges" do
       assert {%{"response" => "ProvideCredentials"}, %{"R1" => 1}} =
-               Fetch.auth_decision(:server, %{}, "R1", %{"source" => "Server"}, @creds)
+               Fetch.auth_decision(:server, %{}, "R1", %{"source" => "Server"}, creds())
 
       assert {%{"response" => "Default"}, %{}} =
-               Fetch.auth_decision(:server, %{}, "R1", %{"source" => "Proxy"}, @creds)
+               Fetch.auth_decision(:server, %{}, "R1", %{"source" => "Proxy"}, creds())
     end
 
     test "caps the attempts map so answered-but-unpruned challenges can't grow it unbounded" do
@@ -51,7 +52,7 @@ defmodule CDPEx.FetchTest do
       assert map_size(full) == 1024
 
       assert {%{"response" => "ProvideCredentials"}, %{"NEW" => 1}} =
-               Fetch.auth_decision(:any, full, "NEW", %{"source" => "Server"}, @creds)
+               Fetch.auth_decision(:any, full, "NEW", %{"source" => "Server"}, creds())
     end
   end
 
@@ -68,7 +69,7 @@ defmodule CDPEx.FetchTest do
       assert_receive {:DOWN, ^ref, :process, ^conn, _}, 1_000
 
       assert {:ok, pid} =
-               Fetch.start_link(conn: conn, browser: self(), username: "u", password: "p")
+               Fetch.start_link(conn: conn, browser: self(), credentials: creds())
 
       assert_receive {:arm_failed, ^pid, :noproc}, 1_000
     end
@@ -96,7 +97,7 @@ defmodule CDPEx.FetchTest do
       conn: conn,
       fake: fake
     } do
-      {:ok, pid} = Fetch.start_link(conn: conn, browser: self(), username: "u", password: "p")
+      {:ok, pid} = Fetch.start_link(conn: conn, browser: self(), credentials: creds())
 
       assert_receive {:fake_cdp_recv, ^fake,
                       %{"id" => id, "method" => "Fetch.enable", "params" => params}},
@@ -116,7 +117,7 @@ defmodule CDPEx.FetchTest do
       # which stands in for the Browser).
       Process.flag(:trap_exit, true)
 
-      {:ok, pid} = Fetch.start_link(conn: conn, browser: self(), username: "u", password: "p")
+      {:ok, pid} = Fetch.start_link(conn: conn, browser: self(), credentials: creds())
 
       assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Fetch.enable"}}, 2_000
       FakeCDP.send_text(fake, ~s({"id":#{id},"result":{}}))
@@ -132,5 +133,54 @@ defmodule CDPEx.FetchTest do
 
       assert_receive {:EXIT, ^pid, :normal}, 2_000
     end
+
+    test "answers a challenge with its credentials, yet its status and crash report omit them",
+         %{conn: conn, fake: fake} do
+      Process.flag(:trap_exit, true)
+      credentials = Secret.hide({"fetch-user-x1", "fetch-s3cret-x1"})
+      {:ok, pid} = Fetch.start_link(conn: conn, browser: self(), credentials: credentials)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Fetch.enable"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{}}))
+      assert_receive {:armed, ^pid}, 2_000
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Fetch.authRequired","params":{"requestId":"R1","authChallenge":{"source":"Proxy"}}})
+      )
+
+      assert_receive {:fake_cdp_recv, ^fake,
+                      %{"id" => aid, "method" => "Fetch.continueWithAuth", "params" => params}},
+                     2_000
+
+      assert params["authChallengeResponse"] == %{
+               "response" => "ProvideCredentials",
+               "username" => "fetch-user-x1",
+               "password" => "fetch-s3cret-x1"
+             }
+
+      FakeCDP.send_text(fake, ~s({"id":#{aid},"result":{}}))
+
+      for term <- [:sys.get_status(pid), :sys.get_state(pid)] do
+        text = inspect(term, limit: :infinity, printable_limit: :infinity)
+        refute text =~ "fetch-s3cret-x1"
+        refute text =~ "fetch-user-x1"
+      end
+
+      log =
+        capture_log(fn ->
+          catch_exit(GenServer.call(pid, :not_a_request))
+          # terminate/2 still disables the page's Fetch domain.
+          assert_receive {:fake_cdp_recv, ^fake, %{"id" => did, "method" => "Fetch.disable"}}, 2_000
+          FakeCDP.send_text(fake, ~s({"id":#{did},"result":{}}))
+          assert_receive {:EXIT, ^pid, _}, 2_000
+        end)
+
+      assert log =~ "CDPEx.Fetch"
+      refute log =~ "fetch-s3cret-x1"
+      refute log =~ "fetch-user-x1"
+    end
   end
+
+  defp creds, do: Secret.hide({"u", "p"})
 end

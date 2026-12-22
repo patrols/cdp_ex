@@ -20,13 +20,15 @@ defmodule CDPEx.Fetch do
 
   alias CDPEx.Connection
   alias CDPEx.ProcessLabel
+  alias CDPEx.Secret
 
   require Logger
 
   @call_timeout 10_000
   @max_tracked_challenges 1024
 
-  defstruct [:conn, :session_id, :username, :password, :source, :browser, attempts: %{}]
+  # credentials: CDPEx.Secret.t({username, password})
+  defstruct [:conn, :session_id, :credentials, :source, :browser, attempts: %{}]
 
   @type t :: %__MODULE__{}
 
@@ -56,8 +58,7 @@ defmodule CDPEx.Fetch do
      %__MODULE__{
        conn: conn,
        session_id: Keyword.get(opts, :session_id),
-       username: Keyword.fetch!(opts, :username),
-       password: Keyword.fetch!(opts, :password),
+       credentials: Keyword.fetch!(opts, :credentials),
        source: Keyword.get(opts, :source, :any),
        browser: Keyword.fetch!(opts, :browser)
      }, {:continue, :arm}}
@@ -119,9 +120,12 @@ defmodule CDPEx.Fetch do
         %__MODULE__{conn: conn, session_id: sid} = state
       ) do
     {response, attempts} =
-      auth_decision(state.source, state.attempts, request_id, params["authChallenge"] || %{},
-        username: state.username,
-        password: state.password
+      auth_decision(
+        state.source,
+        state.attempts,
+        request_id,
+        params["authChallenge"] || %{},
+        state.credentials
       )
 
     _ =
@@ -152,8 +156,9 @@ defmodule CDPEx.Fetch do
   # Decide the authChallengeResponse and the next attempts map for a challenge.
   # Pure, so the source filter + bad-credentials loop guard are unit-testable
   # without Chrome.
-  @spec auth_decision(atom(), map(), String.t(), map(), keyword()) :: {map(), map()}
-  def auth_decision(source_filter, attempts, request_id, challenge, creds) do
+  @spec auth_decision(atom(), map(), String.t(), map(), Secret.t({String.t(), String.t()})) ::
+          {map(), map()}
+  def auth_decision(source_filter, attempts, request_id, challenge, credentials) do
     cond do
       not source_match?(source_filter, challenge["source"]) ->
         {%{"response" => "Default"}, attempts}
@@ -164,10 +169,12 @@ defmodule CDPEx.Fetch do
         {%{"response" => "CancelAuth"}, Map.delete(attempts, request_id)}
 
       true ->
+        {username, password} = credentials.()
+
         response = %{
           "response" => "ProvideCredentials",
-          "username" => Keyword.fetch!(creds, :username),
-          "password" => Keyword.fetch!(creds, :password)
+          "username" => username,
+          "password" => password
         }
 
         {response, track_attempt(attempts, request_id)}

@@ -83,19 +83,69 @@ defmodule CDPEx.ProxyTest do
   end
 
   describe "parse/1 — bad input" do
-    test "rejects unsupported types" do
-      assert {:error, {:invalid_proxy, _}} = Proxy.parse(123)
-      assert {:error, {:invalid_proxy, _}} = Proxy.parse(nil)
+    test "rejects unsupported types, reporting only the type" do
+      for {value, tag} <- [
+            {nil, :atom},
+            {:foo, :atom},
+            {123, :number},
+            {1.5, :number},
+            {fn -> :ok end, :function},
+            {self(), :other},
+            {make_ref(), :other}
+          ] do
+        assert Proxy.parse(value) == {:error, {:invalid_proxy, {:unsupported, tag}}}
+      end
+    end
+
+    test "rejects a charlist URL instead of crashing on it" do
+      assert Proxy.parse(~c"http://user:supersecret@host:8080") ==
+               {:error, {:invalid_proxy, {:unsupported, :list}}}
+    end
+
+    test "an unsupported value is reported by type, not echoed" do
+      assert Proxy.parse({:url, "http://user:supersecret@host:8080"}) ==
+               {:error, {:invalid_proxy, {:unsupported, :tuple}}}
+    end
+
+    test "rejects a URL with a path, query or fragment (a misparsed password)" do
+      for url <- [
+            "http://user:8080/x@proxy:3128",
+            "http://user:pa?ss@proxy:3128",
+            "http://host:8080/path",
+            "http://host:8080?q=1",
+            "http://host:8080#frag"
+          ] do
+        assert Proxy.parse(url) == {:error, {:invalid_proxy, {:malformed_url, :redacted}}}
+      end
+
+      assert {:ok, %{server: "http://host:8080"}} = Proxy.parse("http://host:8080/")
+    end
+
+    test "rejects userinfo in the keyword or map form's :server" do
+      for proxy <- [
+            [server: "http://user:supersecret@host:9"],
+            %{server: "user:supersecret@host:9"}
+          ] do
+        assert Proxy.parse(proxy) == {:error, {:invalid_proxy, :userinfo_in_server}}
+      end
     end
   end
 
   describe "credential redaction in error terms" do
-    test "the malformed-url error strips userinfo (no password leak)" do
-      assert {:error, {:invalid_proxy, {:malformed_url, redacted}}} =
-               Proxy.parse("socks5://user:supersecret@host")
-
-      refute redacted =~ "supersecret"
-      refute redacted =~ "user"
+    test "the malformed-url error never echoes the URL, wherever its password sits" do
+      for url <- [
+            "socks5://user:supersecret@host",
+            "user:supersecret@host:8080",
+            "socks5://user:super@secret@host",
+            # no "@": URI reads "user" as the host and the password as path/query/fragment
+            "http://user:pa/supersecret:host:8080",
+            "http://user:pa?supersecret:host:8080",
+            "http://user:pa#supersecret:host:8080"
+          ] do
+        assert {:error, reason} = Proxy.parse(url)
+        assert reason == {:invalid_proxy, {:malformed_url, :redacted}}
+        refute inspect(reason) =~ "secret"
+      end
     end
 
     test "the missing-server error echoes only the option keys, not their values" do
