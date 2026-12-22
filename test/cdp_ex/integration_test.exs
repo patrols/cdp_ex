@@ -84,19 +84,21 @@ defmodule CDPEx.IntegrationTest do
     end
 
     test "Chrome dies with the VM that launched it, even when terminate/2 never runs" do
-      # A separate VM launches Chrome and halts at once: no terminate/2, no stop/1.
+      # A separate VM launches Chrome and halts at once: no terminate/2, no stop/1. It
+      # halts with 42 because a script that raises exits 1.
       script = """
       {:ok, _} = Application.ensure_all_started(:cdp_ex)
       {:ok, browser} = CDPEx.launch()
       %{os_pid: os_pid, user_data_dir: dir} = :sys.get_state(browser).chrome
       IO.puts("chrome=\#{os_pid} dir=\#{dir}")
-      System.halt(1)
+      System.halt(42)
       """
 
       code_path = Enum.flat_map(:code.get_path(), &["-pa", to_string(&1)])
       elixir = System.find_executable("elixir")
-      {out, 1} = System.cmd(elixir, code_path ++ ["-e", script], stderr_to_stdout: true)
-      [_, os_pid, dir] = Regex.run(~r/chrome=(\d+) dir=(\S+)/, out)
+      {out, status} = System.cmd(elixir, code_path ++ ["-e", script], stderr_to_stdout: true)
+      assert status == 42, "the child VM failed (exit #{status}):\n#{out}"
+      assert [_, os_pid, dir] = Regex.run(~r/chrome=(\d+) dir=(\S+)/, out)
       by_profile = ["-f", "--", "--user-data-dir=#{dir}"]
 
       on_exit(fn ->
