@@ -117,7 +117,9 @@ defmodule CDPEx.Connection do
   Chrome reports `Inspector.targetReloadedAfterCrash`. Those three, and `Target.*` and
   `Fetch.*` calls (served by the browser, not the renderer), are still sent while it
   is crashed, and a `Target.*` or `Fetch.*` call in flight at the crash still gets
-  Chrome's reply.
+  Chrome's reply. `await_event/4` waiters are not split this way (a waiter holds an
+  opaque matcher, not a method): every waiter on the session fails, even one parked
+  for a browser-served event such as `Fetch.requestPaused`.
   """
   @spec call(GenServer.server(), String.t(), map(), timeout(), keyword()) ::
           {:ok, map()} | {:error, call_error()}

@@ -336,7 +336,7 @@ defmodule CDPEx do
   answers the proxy auth challenge on each page** — so you just `new_page/2` and
   `CDPEx.Page.navigate/3`, no manual `CDPEx.Page.authenticate/4`. See `CDPEx.Proxy` for
   the accepted forms (the keyword form avoids percent-encoding special-character
-  passwords). In the keyword form give both `:username` and `:password` or neither:
+  passwords). In the keyword or map form give both `:username` and `:password` or neither:
   half a login, including a username with an empty password (an API-key-as-username
   proxy), fails the launch with `{:error, {:invalid_proxy, :incomplete_credentials}}`.
 
