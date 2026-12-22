@@ -773,6 +773,22 @@ defmodule CDPEx.IntegrationTest do
       assert {:ok, 1234} = Page.evaluate(page, "window.scrollY")
     end
 
+    test "trusted click/3 and click_text/3 hit a target scrolled into view under CSS smooth scrolling",
+         %{page: page, fixture: fixture} do
+      {:ok, _} = Page.navigate(page, fixture <> "interact?smooth", wait_until: :load)
+
+      assert :ok = Page.click(page, "#far-btn")
+      assert :ok = Page.scroll(page, :top)
+      assert :ok = Page.click_text(page, "Far below")
+      assert :ok = Page.click(page, "#deep-btn")
+
+      assert [
+               %{"id" => "far-btn", "trusted" => true},
+               %{"id" => "far-btn", "trusted" => true},
+               %{"id" => "deep-btn", "trusted" => true}
+             ] = clicks(page)
+    end
+
     test "type/4 enters text into a field and fires input events", %{page: page, fixture: fixture} do
       {:ok, _} = Page.navigate(page, fixture)
       assert :ok = Page.type(page, "#name", "Ada")

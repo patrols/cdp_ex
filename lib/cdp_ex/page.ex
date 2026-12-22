@@ -955,8 +955,9 @@ defmodule CDPEx.Page do
   @doc """
   Clicks the first element matching `css` with a real, trusted mouse event.
 
-  Scrolls the element into view, then dispatches `Input.dispatchMouseEvent`
-  `mousePressed`/`mouseReleased` at its center, so `event.isTrusted` is `true`.
+  Scrolls the element into view (instantly, even under CSS `scroll-behavior: smooth`),
+  then dispatches `Input.dispatchMouseEvent` `mousePressed`/`mouseReleased` at its
+  center, so `event.isTrusted` is `true`.
 
   The click is dispatched at the element's center but is **not** verified against
   what is actually on top — if an overlay covers the center, the overlay receives
@@ -1302,13 +1303,28 @@ defmodule CDPEx.Page do
 
   defp synthetic_phase(_reason), do: :dispatch
 
+  # Centres `el` unless it is wholly in view (also of every clipping ancestor), as
+  # scrollIntoViewIfNeeded() did, but instantly: that and a default scrollIntoView()
+  # follow CSS `scroll-behavior: smooth`, so the box read right after would still be
+  # the off-screen one and the click would land on nothing.
+  @scroll_into_view """
+  var vr = el.getBoundingClientRect();
+      var hidden = vr.top < 0 || vr.left < 0 || vr.bottom > window.innerHeight || vr.right > window.innerWidth;
+      for (var sp = el.parentElement; sp && !hidden; sp = sp.parentElement) {
+        var ss = getComputedStyle(sp);
+        if (ss.overflowX === "visible" && ss.overflowY === "visible") { continue; }
+        var pr = sp.getBoundingClientRect();
+        hidden = vr.top < pr.top || vr.left < pr.left || vr.bottom > pr.bottom || vr.right > pr.right;
+      }
+      if (hidden) { el.scrollIntoView({block: "center", inline: "center", behavior: "instant"}); }\
+  """
+
   defp trusted_click(page, locator, not_found, label, opts) do
     js = """
     (function () {
       var el = #{locator};
       if (!el) { return {found: false}; }
-      if (el.scrollIntoViewIfNeeded) { el.scrollIntoViewIfNeeded(); }
-      else { el.scrollIntoView({block: "center", inline: "center"}); }
+      #{@scroll_into_view}
       var r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) { return {found: true, clickable: false}; }
       return {found: true, clickable: true, x: r.left + r.width / 2, y: r.top + r.height / 2};

@@ -8,6 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - A CDP frame whose JSON carries a lone UTF-16 surrogate escape (e.g. page JS slicing an emoji in half, then `Page.html/2` or `Page.evaluate/3`) is no longer dropped, leaving its caller to wait out the whole timeout: each lone surrogate becomes U+FFFD and the frame is decoded again. Ported from someson/cdp_ex (#156).
+- A trusted `Page.click/3` or `Page.click_text/3` on a page with CSS `scroll-behavior: smooth` clicked where the target was before the scroll (often off screen) and still returned `:ok`. The target is now scrolled into view instantly, including inside a smooth-scrolling container. Ported from someson/cdp_ex (#156).
 
 ## [0.14.0] - 2026-10-22
 

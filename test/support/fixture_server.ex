@@ -174,6 +174,7 @@ defmodule CDPEx.FixtureServer do
   # Clicks land in window.clicks as {id, tag, trusted}. #late-btn appears only when a test
   # calls armLate(ms), at the end of the page so it can't shift another target mid-click.
   # #wrapper is wider than its button, so its center hits the wrapper itself.
+  # #deep-btn and #far-btn start out of view: clipped by #scroller, and below the fold.
   defp interact_page(smooth?) do
     style = if smooth?, do: "<style>html { scroll-behavior: smooth; }</style>", else: ""
 
@@ -197,7 +198,9 @@ defmodule CDPEx.FixtureServer do
         <button id="icon-close"><svg width="16" height="16"><title>Close</title><rect width="16" height="16"></rect></svg></button>
         <a id="next-link" href="#"><span style="display:contents">Next</span></a>
         <svg width="80" height="20"><text id="svg-zoom" x="0" y="15">Zoom</text></svg>
+        <div id="scroller" style="height:60px;overflow:auto;scroll-behavior:smooth"><div style="height:1000px"></div><button id="deep-btn">Deep inside</button></div>
         <div style="height:5000px"></div>
+        <button id="far-btn">Far below</button>
         <p id="footer">end</p>
         <div id="late-slot"></div>
         <script>
