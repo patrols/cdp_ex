@@ -301,7 +301,9 @@ defmodule CDPEx.PoolTest do
     assert opts[:proxy] == proxy
 
     for term <- [:sys.get_status(pool), :sys.get_state(pool)] do
-      refute inspect(term, limit: :infinity, printable_limit: :infinity) =~ "pool-s3cret"
+      text = inspect(term, limit: :infinity, printable_limit: :infinity)
+      refute text =~ "pool-s3cret"
+      refute text =~ "pool-user"
     end
 
     log =
@@ -313,6 +315,7 @@ defmodule CDPEx.PoolTest do
 
     assert log =~ "CDPEx.Pool"
     refute log =~ "pool-s3cret"
+    refute log =~ "pool-user"
   end
 
   test "a launch failure doesn't fail a waiter still covered by another in-flight launch (#22)" do

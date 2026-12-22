@@ -338,6 +338,10 @@ CDPEx.with_page(browser, fn page ->
 end)
 ```
 
+The credentials stay out of the browser's state and crash reports. A supervisor that
+starts `CDPEx.Browser` or `CDPEx.Pool` from a child spec still holds the spec,
+`:proxy` included, in its own state (`:sys.get_status/1` on the supervisor shows it).
+
 For a one-off HTTP Basic challenge on an *origin* (not a proxy), arm it per page with
 `authenticate/4` before navigating:
 `CDPEx.Page.authenticate(page, "user", "pass", source: :server)`.

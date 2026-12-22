@@ -345,6 +345,11 @@ defmodule CDPEx do
   fails the launch with `{:error, {:invalid_proxy, _}}` (`:proxy` appends to `:extra_args`,
   which an `:args` override discards, so the two are mutually exclusive; use one). Don't
   set `--proxy-server` in `:extra_args` yourself when using `:proxy`.
+
+  The browser (and a `CDPEx.Pool`) keeps the credentials out of its state and crash
+  reports, but a supervisor that starts `CDPEx.Browser` or `CDPEx.Pool` from a child
+  spec keeps that spec, `:proxy` included, in its own state: `:sys.get_status/1` on
+  the supervisor shows it.
   """
   @spec launch(keyword()) :: GenServer.on_start()
   def launch(opts \\ []) do
