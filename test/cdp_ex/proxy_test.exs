@@ -80,6 +80,40 @@ defmodule CDPEx.ProxyTest do
       assert {:ok, %{username: nil, password: nil}} =
                Proxy.parse(server: "host:8080", username: "", password: "")
     end
+
+    test "accepts both credentials absent, nil or blank as an open proxy" do
+      for creds <- [[], [username: nil, password: nil], [username: "", password: nil]],
+          opts <- [[server: "host:8080"] ++ creds, Map.new([server: "host:8080"] ++ creds)] do
+        assert {:ok, %{username: nil, password: nil}} = Proxy.parse(opts)
+      end
+    end
+
+    test "rejects only one of :username and :password" do
+      for creds <- [
+            [username: "u"],
+            [password: "kw-half-s3cret"],
+            [username: "u", password: nil],
+            [username: "u", password: ""],
+            [username: nil, password: "kw-half-s3cret"],
+            [username: "", password: "kw-half-s3cret"]
+          ],
+          opts <- [[server: "host:8080"] ++ creds, Map.new([server: "host:8080"] ++ creds)] do
+        assert Proxy.parse(opts) == {:error, {:invalid_proxy, :incomplete_credentials}}
+      end
+    end
+
+    test "rejects a non-string :username or :password, naming only the field" do
+      for {creds, field} <- [
+            {[username: :u, password: "kw-type-s3cret"], :username},
+            {[username: ~c"u", password: "kw-type-s3cret"], :username},
+            {[username: "u", password: ~c"kw-type-s3cret"], :password},
+            {[username: "u", password: 1234], :password},
+            {[password: {:secret, "kw-type-s3cret"}], :password}
+          ],
+          opts <- [[server: "host:8080"] ++ creds, Map.new([server: "host:8080"] ++ creds)] do
+        assert Proxy.parse(opts) == {:error, {:invalid_proxy, {:invalid_credentials, field}}}
+      end
+    end
   end
 
   describe "parse/1 — bad input" do

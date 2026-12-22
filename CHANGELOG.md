@@ -9,6 +9,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - The process that watches a navigation wait is labelled `{:cdp_page_helper, :target_watch, target_id}` (was `:detach_watch`) and now runs for `:dedicated` pages too, to catch a renderer crash (#156).
 - `:proxy` rejects two inputs that used to put credentials on Chrome's command line or drop them: a URL with a path, query or fragment (usually an unencoded `/`, `?` or `#` in the password, which made it misparse and launch without auth) returns `{:invalid_proxy, {:malformed_url, _}}`, and a keyword or map `:server` containing `@` returns `{:invalid_proxy, :userinfo_in_server}`. A trailing `/` is still accepted (#157).
+- A keyword or map `:proxy` with only one of `:username` and `:password` returns `{:invalid_proxy, :incomplete_credentials}`, and one whose `:username` or `:password` isn't a string `{:invalid_proxy, {:invalid_credentials, :username | :password}}`, instead of launching through the proxy without auth. Neither echoes the values. Both absent, `nil` or `""` is still an open proxy (#158).
 - `{:invalid_proxy, {:malformed_url, _}}` carries `:redacted` instead of the URL with its userinfo stripped: a malformed URL can hold its password outside the userinfo, so it is never echoed (#157).
 - The internal state of `CDPEx.Browser`, `CDPEx.Fetch` and `CDPEx.Pool` changes shape with no `code_change/3`: restart running browsers and pools across this upgrade rather than hot-upgrading them (#157).
 
