@@ -12,6 +12,10 @@ defmodule CDPEx.Proxy do
   (e.g. `p@ss` → `p%40ss`); they are decoded back on parse. The keyword form takes
   credentials verbatim, so prefer it when a password contains reserved characters.
 
+  Credentials never go on Chrome's command line, so a URL with a path, query or
+  fragment (usually an unencoded `/`, `?` or `#` in the password) and a keyword-form
+  `:server` containing `@` are rejected with `{:error, {:invalid_proxy, _}}`.
+
   See the `:proxy` option on `CDPEx.launch/1`.
   """
 
@@ -26,9 +30,16 @@ defmodule CDPEx.Proxy do
   """
   @spec parse(term()) :: {:ok, t()} | {:error, {:invalid_proxy, term()}}
   def parse(url) when is_binary(url), do: parse_url(url)
-  def parse(opts) when is_list(opts), do: parse_opts(Map.new(opts))
+
+  def parse(opts) when is_list(opts) do
+    if Keyword.keyword?(opts),
+      do: parse_opts(Map.new(opts)),
+      else: {:error, {:invalid_proxy, {:unsupported, :list}}}
+  end
+
   def parse(%{} = opts), do: parse_opts(opts)
-  def parse(other), do: {:error, {:invalid_proxy, {:unsupported, other}}}
+  # Only the type: the value may be a credentialed URL in an unsupported form.
+  def parse(other), do: {:error, {:invalid_proxy, {:unsupported, type_tag(other)}}}
 
   @doc "The `--proxy-server=…` Chrome flag for a parsed proxy."
   @spec to_arg(t()) :: String.t()
@@ -48,8 +59,11 @@ defmodule CDPEx.Proxy do
 
   defp parse_url(url) do
     case URI.parse(url) do
-      %URI{scheme: scheme, host: host, port: port} = uri
-      when is_binary(scheme) and is_binary(host) and host != "" and is_integer(port) ->
+      # A path, query or fragment means the URL is a misparse: an unencoded "/", "?" or
+      # "#" in the password ends the authority early, leaving part of it as host:port.
+      %URI{scheme: scheme, host: host, port: port, path: path, query: nil, fragment: nil} = uri
+      when is_binary(scheme) and is_binary(host) and host != "" and is_integer(port) and
+             path in [nil, "", "/"] ->
         {user, pass} = split_userinfo(uri.userinfo)
 
         {:ok,
@@ -61,18 +75,31 @@ defmodule CDPEx.Proxy do
   end
 
   defp parse_opts(%{server: server} = opts) when is_binary(server) and server != "" do
-    server = if String.contains?(server, "://"), do: server, else: "#{scheme(opts)}://#{server}"
-
-    {:ok,
-     %{
-       server: server,
-       username: blank_to_nil(opts[:username]),
-       password: blank_to_nil(opts[:password])
-     }}
+    # Userinfo in :server would reach Chrome's command line (and `ps`) via --proxy-server.
+    if String.contains?(server, "@") do
+      {:error, {:invalid_proxy, :userinfo_in_server}}
+    else
+      server = if String.contains?(server, "://"), do: server, else: "#{scheme(opts)}://#{server}"
+      {:ok, opts_proxy(server, opts)}
+    end
   end
 
   # Echo only the keys, never the values — opts may carry :password.
   defp parse_opts(opts), do: {:error, {:invalid_proxy, {:missing_server, Map.keys(opts)}}}
+
+  defp opts_proxy(server, opts) do
+    %{
+      server: server,
+      username: blank_to_nil(opts[:username]),
+      password: blank_to_nil(opts[:password])
+    }
+  end
+
+  defp type_tag(value) when is_atom(value), do: :atom
+  defp type_tag(value) when is_number(value), do: :number
+  defp type_tag(value) when is_tuple(value), do: :tuple
+  defp type_tag(value) when is_function(value), do: :function
+  defp type_tag(_value), do: :other
 
   defp scheme(opts), do: Map.get(opts, :scheme, "http")
 

@@ -53,6 +53,11 @@ defmodule CDPEx.BrowserTest do
       assert {:error, {:invalid_proxy, _}} = Browser.start_link(proxy: "not a url")
     end
 
+    test "a charlist :proxy fails with {:invalid_proxy, _}, not a badarg echoing the URL" do
+      assert {:error, {:invalid_proxy, {:unsupported, :list}}} =
+               CDPEx.launch(proxy: ~c"http://user:supersecret@host:8080")
+    end
+
     test "rejects :proxy combined with a full :args override (the flag would be dropped)" do
       # :proxy appends --proxy-server to :extra_args, which an :args override discards;
       # arming auth for a proxy Chrome never received is worse than a no-op, so reject.

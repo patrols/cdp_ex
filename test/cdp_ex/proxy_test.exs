@@ -87,6 +87,35 @@ defmodule CDPEx.ProxyTest do
       assert {:error, {:invalid_proxy, _}} = Proxy.parse(123)
       assert {:error, {:invalid_proxy, _}} = Proxy.parse(nil)
     end
+
+    test "rejects a charlist URL instead of crashing on it" do
+      assert Proxy.parse(~c"http://user:supersecret@host:8080") ==
+               {:error, {:invalid_proxy, {:unsupported, :list}}}
+    end
+
+    test "an unsupported value is reported by type, not echoed" do
+      assert Proxy.parse({:url, "http://user:supersecret@host:8080"}) ==
+               {:error, {:invalid_proxy, {:unsupported, :tuple}}}
+    end
+
+    test "rejects a URL with a path, query or fragment (a misparsed password)" do
+      for url <- [
+            "http://user:8080/x@proxy:3128",
+            "http://user:pa?ss@proxy:3128",
+            "http://host:8080/path",
+            "http://host:8080?q=1"
+          ] do
+        assert {:error, {:invalid_proxy, {:malformed_url, redacted}}} = Proxy.parse(url)
+        refute redacted =~ "user"
+      end
+
+      assert {:ok, %{server: "http://host:8080"}} = Proxy.parse("http://host:8080/")
+    end
+
+    test "rejects userinfo in the keyword form's :server" do
+      assert Proxy.parse(server: "http://user:supersecret@host:9") ==
+               {:error, {:invalid_proxy, :userinfo_in_server}}
+    end
   end
 
   describe "credential redaction in error terms" do
