@@ -544,7 +544,7 @@ defmodule CDPEx.Pool do
 
   defp validate_timeout!(other) do
     raise ArgumentError,
-          "invalid :checkout_timeout #{inspect(other)} " <>
+          "invalid checkout timeout #{inspect(other)} " <>
             "(expected integer ms in 0..4_294_967_295 or :infinity)"
   end
 

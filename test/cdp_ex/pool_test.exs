@@ -59,13 +59,13 @@ defmodule CDPEx.PoolTest do
     pool = start_pool(size: 1)
 
     for bad <- [1.5, -5, 4_294_967_296, :soon, nil] do
-      assert_raise ArgumentError, ~r/invalid :checkout_timeout/, fn -> Pool.checkout(pool, bad) end
+      assert_raise ArgumentError, ~r/invalid checkout timeout/, fn -> Pool.checkout(pool, bad) end
 
-      assert_raise ArgumentError, ~r/invalid :checkout_timeout/, fn ->
+      assert_raise ArgumentError, ~r/invalid checkout timeout/, fn ->
         Pool.with_browser(pool, fn _ -> :ran end, bad)
       end
 
-      assert_raise ArgumentError, ~r/invalid :checkout_timeout/, fn ->
+      assert_raise ArgumentError, ~r/invalid checkout timeout/, fn ->
         Pool.with_page(pool, fn _ -> :ran end, checkout_timeout: bad)
       end
     end

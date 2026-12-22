@@ -97,10 +97,24 @@ defmodule CDPEx.IntegrationTest do
       elixir = System.find_executable("elixir")
       {out, 1} = System.cmd(elixir, code_path ++ ["-e", script], stderr_to_stdout: true)
       [_, os_pid, dir] = Regex.run(~r/chrome=(\d+) dir=(\S+)/, out)
-      on_exit(fn -> File.rm_rf(dir) end)
+      by_profile = ["-f", "--", "--user-data-dir=#{dir}"]
+
+      on_exit(fn ->
+        System.cmd("kill", ["-9", os_pid], stderr_to_stdout: true)
+        System.cmd("pkill", ["-9" | by_profile], stderr_to_stdout: true)
+        File.rm_rf(dir)
+      end)
 
       assert eventually(fn -> not os_alive?(os_pid) end, 250),
              "Chrome (os pid #{os_pid}) outlived the VM that launched it"
+
+      assert eventually(fn -> match?({_, 1}, System.cmd("pgrep", by_profile)) end, 250),
+             "a Chrome helper still runs with the dead VM's profile dir"
+
+      # The next launch on this host sweeps the dead VM's profile dir.
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      refute File.exists?(dir)
     end
 
     test "launch/1 returns well under the timeout ceiling (readiness is polled)" do
