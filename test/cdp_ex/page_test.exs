@@ -866,6 +866,73 @@ defmodule CDPEx.PageTest do
       assert {:ok, %Page{}, %{status: 200, url: "http://example.test/"}} = Task.await(task, 2_000)
     end
 
+    test "navigate/3 with response: true recovers from a crash during its Network.enable", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      task =
+        Task.async(fn ->
+          Page.navigate(page, "http://example.test/", response: true, timeout: 5_000)
+        end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"method" => "Network.enable"}}, 2_000
+      FakeCDP.send_text(fake, @crash)
+
+      assert_receive {:fake_cdp_recv, ^fake,
+                      %{"id" => bid, "method" => "Page.navigate", "params" => blank}},
+                     2_000
+
+      assert blank == %{"url" => "about:blank"}
+      FakeCDP.send_text(fake, ~s({"id":#{bid},"result":{"frameId":"F","loaderId":"BLANK"}}))
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => nid, "method" => "Network.enable"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{nid},"result":{}}))
+      wait_until_any_subscribed(conn, "Network.responseReceived")
+
+      assert_receive {:fake_cdp_recv, ^fake,
+                      %{"id" => id, "method" => "Page.navigate", "params" => %{"url" => url}}},
+                     2_000
+
+      assert url == "http://example.test/"
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{"frameId":"F","loaderId":"L"}}))
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Network.responseReceived","params":{"type":"Document","loaderId":"L","frameId":"F","response":{"status":200,"url":"http://example.test/"}}})
+      )
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Page.lifecycleEvent","params":{"name":"networkAlmostIdle","loaderId":"L","frameId":"F"}})
+      )
+
+      assert {:ok, %Page{}, %{status: 200, url: "http://example.test/"}} = Task.await(task, 2_000)
+    end
+
+    test "navigate/3 with response: true returns a re-crash after the recovery", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      FakeCDP.send_text(fake, @crash)
+      assert eventually(fn -> Connection.crashed?(conn, nil, 1_000) end)
+
+      task =
+        Task.async(fn ->
+          Page.navigate(page, "http://example.test/", response: true, timeout: 5_000)
+        end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => bid, "method" => "Page.navigate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{bid},"result":{"frameId":"F","loaderId":"BLANK"}}))
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"method" => "Network.enable"}}, 2_000
+      FakeCDP.send_text(fake, @crash)
+
+      assert {:error, :target_crashed} = Task.await(task, 2_000)
+      refute_received {:fake_cdp_recv, ^fake, %{"method" => "Page.navigate"}}
+    end
+
     test "navigate/3 with response: true returns a failed recovery navigation's error", %{
       page: page,
       conn: conn,

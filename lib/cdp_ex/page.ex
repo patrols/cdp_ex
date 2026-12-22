@@ -146,7 +146,12 @@ defmodule CDPEx.Page do
       whose renderer crashed, the lazy `Network.enable` is refused, so it first navigates
       to `about:blank` to bring up a new renderer (within the same `:timeout`), then
       navigates to `url` and captures its response; `url` loads only once. If that
-      recovery navigation fails, its error is returned.
+      recovery navigation fails, its error is returned, so a `{:navigate, _}` error may
+      come from it rather than from `url`. The recovery leaves an `about:blank` history
+      entry before `url` (a later back navigation lands there) and emits that document's
+      frame and lifecycle events. A recovery that runs out of `:timeout` but that Chrome
+      accepts late leaves the page refusing calls with `:target_crashed` until the next
+      navigation, so retrying recovers it.
     * `:timeout` — overall ceiling in ms (default 30_000); spans the lazy `Network.enable`,
       the event subscription, the navigation, and the readiness/capture wait
   """

@@ -21,6 +21,8 @@ defmodule CDPEx.Proxy do
   `{:error, {:invalid_proxy, :incomplete_credentials}}`, and one that isn't a string
   `{:error, {:invalid_proxy, {:invalid_credentials, :username | :password}}}`, rather
   than launching through the proxy without auth. Neither error echoes the values.
+  An empty password with a username (a proxy that takes an API key as the username) is
+  not supported: it counts as half a login and returns `:incomplete_credentials`.
 
   See the `:proxy` option on `CDPEx.launch/1`.
   """
