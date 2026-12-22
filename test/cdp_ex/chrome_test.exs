@@ -81,10 +81,63 @@ defmodule CDPEx.ChromeTest do
   describe "spawn_command/2" do
     @tag skip: match?({:win32, _}, :os.type()) && "no /bin/sh watchdog on Windows"
     test "runs Chrome under the /bin/sh watchdog, with its args passed through" do
-      assert {"/bin/sh", ["-c", script, "/opt/chrome", "--headless", "about:blank"]} =
+      assert {"/bin/sh",
+              ["-c", script, "cdp_ex-watchdog", "/opt/chrome", "--headless", "about:blank"]} =
                Chrome.spawn_command("/opt/chrome", ["--headless", "about:blank"])
 
-      assert script =~ ~s(exec "$0" "$@")
+      assert script =~ ~s(exec "$b" "$@")
+    end
+
+    @tag skip: match?({:win32, _}, :os.type()) && "no /bin/sh watchdog on Windows"
+    test "expands a relative binary against the cwd, as a direct spawn would" do
+      assert {"/bin/sh", ["-c", _script, "cdp_ex-watchdog", binary]} =
+               Chrome.spawn_command("chrome", [])
+
+      assert binary == Path.join(File.cwd!(), "chrome")
+    end
+
+    @tag skip: match?({:win32, _}, :os.type()) && "no /bin/sh watchdog on Windows"
+    test "the child keeps the Port's OS pid and dies when the Port closes" do
+      {sh, argv} = Chrome.spawn_command("/bin/sleep", ["300"])
+      port = Port.open({:spawn_executable, sh}, [:binary, :exit_status, args: argv])
+      {:os_pid, os_pid} = Port.info(port, :os_pid)
+      on_exit(fn -> System.cmd("kill", ["-9", to_string(os_pid)], stderr_to_stdout: true) end)
+
+      assert eventually(fn -> ps_comm(os_pid) =~ "sleep" end)
+
+      # Closing the Port closes the child's stdin, as the VM exiting does; no kill here.
+      Port.close(port)
+      assert eventually(fn -> not os_alive?(os_pid) end)
+    end
+  end
+
+  describe "exit_reason/2" do
+    @describetag skip: match?({:win32, _}, :os.type()) && "no /bin/sh watchdog on Windows"
+    @describetag :tmp_dir
+
+    test "a binary the shell can't find is a spawn failure" do
+      assert {:launch_failed, {:spawn, :enoent}} = run_watchdog("/no/such/chrome")
+    end
+
+    test "a binary whose interpreter is missing is a spawn failure", %{tmp_dir: tmp} do
+      stub = write_stub!(tmp, "bad-shebang", "#!/no/such/interp\n")
+      assert {:launch_failed, {:spawn, :enoent}} = run_watchdog(stub)
+      assert Chrome.launch(chrome_binary: stub) == {:error, {:launch_failed, {:spawn, :enoent}}}
+    end
+
+    test "a wrapper script exiting 127 by itself keeps its exit and stderr", %{tmp_dir: tmp} do
+      stub = write_stub!(tmp, "chromium", "#!/bin/sh\nno-such-cmd --headless\n")
+
+      assert {:chrome_exited, 127, excerpt} = run_watchdog(stub)
+      assert excerpt =~ "no-such-cmd"
+
+      assert {:error, {:chrome_exited, 127, excerpt}} = Chrome.launch(chrome_binary: stub)
+      assert excerpt =~ "no-such-cmd"
+    end
+
+    test "a wrapper script exiting 126 by itself keeps its exit and stderr", %{tmp_dir: tmp} do
+      stub = write_stub!(tmp, "chrome", "#!/bin/sh\necho 'cannot run chrome' >&2\nexit 126\n")
+      assert {:chrome_exited, 126, "cannot run chrome\n"} = run_watchdog(stub)
     end
   end
 
@@ -178,10 +231,42 @@ defmodule CDPEx.ChromeTest do
       dead = dead_os_pid()
       dir = owned_dir!(tmp, "cdp_ex-#{dead}-1", "host-b\npid:[7]\n")
 
-      assert Chrome.sweep_stale_profile_dirs(tmp, "host-a\npid:[7]\n") == :ok
+      assert Chrome.sweep_stale_profile_dirs(tmp, owner: "host-a\npid:[7]\n") == :ok
       assert File.dir?(dir)
-      assert Chrome.sweep_stale_profile_dirs(tmp, "host-b\npid:[7]\n") == :ok
+      assert Chrome.sweep_stale_profile_dirs(tmp, owner: "host-b\npid:[7]\n") == :ok
       refute File.exists?(dir)
+    end
+
+    test "probes a pid only for a dir it would remove", %{tmp_dir: tmp} do
+      test_pid = self()
+
+      probe = fn pid ->
+        send(test_pid, {:probed, pid})
+        true
+      end
+
+      owner = "host-a\npid:[7]\n"
+
+      owned_dir!(tmp, "cdp_ex-101-1", "other-host\npid:[1]\n")
+      mkdir!(tmp, "cdp_ex-102-1")
+      File.write!(Path.join(tmp, "cdp_ex-103-1"), "")
+      File.ln_s!(owned_dir!(tmp, "target", owner), Path.join(tmp, "cdp_ex-104-1"))
+
+      assert Chrome.sweep_stale_profile_dirs(tmp, owner: owner, pid_gone?: probe) == :ok
+      refute_received {:probed, _}
+
+      owned = owned_dir!(tmp, "cdp_ex-105-1", owner)
+      assert Chrome.sweep_stale_profile_dirs(tmp, owner: owner, pid_gone?: probe) == :ok
+      assert_received {:probed, "105"}
+      refute_received {:probed, _}
+      refute File.exists?(owned)
+    end
+
+    test "sweeps nothing when the owner is unknown", %{tmp_dir: tmp} do
+      dir = owned_dir!(tmp, "cdp_ex-#{dead_os_pid()}-1", Chrome.owner_id())
+
+      assert Chrome.sweep_stale_profile_dirs(tmp, owner: nil) == :ok
+      assert File.dir?(dir)
     end
 
     test "keeps the profile dirs of this VM", %{tmp_dir: tmp} do
@@ -383,6 +468,47 @@ defmodule CDPEx.ChromeTest do
     dir = Path.join(tmp, name)
     File.mkdir!(dir)
     dir
+  end
+
+  # Runs `binary` under the watchdog with no args and returns exit_reason/2 of its exit.
+  defp run_watchdog(binary) do
+    {sh, argv} = Chrome.spawn_command(binary, [])
+
+    port =
+      Port.open({:spawn_executable, sh}, [:binary, :stderr_to_stdout, :exit_status, args: argv])
+
+    collect_exit(port, "")
+  end
+
+  defp collect_exit(port, buffer) do
+    receive do
+      {^port, {:data, data}} -> collect_exit(port, buffer <> data)
+      {^port, {:exit_status, status}} -> Chrome.exit_reason(status, buffer)
+    after
+      5_000 -> flunk("no exit status from the watchdog")
+    end
+  end
+
+  defp ps_comm(os_pid) do
+    {out, _} = System.cmd("ps", ["-o", "comm=", "-p", to_string(os_pid)], stderr_to_stdout: true)
+    out
+  end
+
+  defp os_alive?(os_pid),
+    do: match?({_, 0}, System.cmd("kill", ["-0", to_string(os_pid)], stderr_to_stdout: true))
+
+  defp eventually(fun, retries \\ 100) do
+    cond do
+      fun.() ->
+        true
+
+      retries == 0 ->
+        false
+
+      true ->
+        Process.sleep(50)
+        eventually(fun, retries - 1)
+    end
   end
 
   # The OS pid of a process that has run and exited (and been reaped), so `kill -0`
