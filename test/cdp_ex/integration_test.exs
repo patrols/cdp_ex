@@ -1927,6 +1927,23 @@ defmodule CDPEx.IntegrationTest do
     end
 
     for transport <- [:dedicated, :session] do
+      test "navigate/3 with response: true recovers a crashed page (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        crash(page)
+        await_crashed(page)
+
+        assert {:ok, _page, %{status: 200, url: ^fixture}} =
+                 Page.navigate(page, fixture, response: true, wait_until: :load, timeout: 10_000)
+
+        assert {:ok, "Hello"} = Page.text(page, "#greeting")
+      end
+
       test "Page.reload recovers a crashed page (#{transport})", %{fixture: fixture} do
         {:ok, browser} = CDPEx.launch()
         on_exit(fn -> stop_quietly(browser) end)
