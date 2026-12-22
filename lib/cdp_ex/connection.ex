@@ -116,7 +116,8 @@ defmodule CDPEx.Connection do
   until a `Page.navigate`, `Page.reload` or `Page.navigateToHistoryEntry` succeeds or
   Chrome reports `Inspector.targetReloadedAfterCrash`. Those three, and `Target.*` and
   `Fetch.*` calls (served by the browser, not the renderer), are still sent while it
-  is crashed.
+  is crashed, and a `Target.*` or `Fetch.*` call in flight at the crash still gets
+  Chrome's reply.
   """
   @spec call(GenServer.server(), String.t(), map(), timeout(), keyword()) ::
           {:ok, map()} | {:error, call_error()}
@@ -635,15 +636,17 @@ defmodule CDPEx.Connection do
   end
 
   # Chrome queues a call to a crashed renderer until a new document replaces it, so it
-  # would only time out: it fails at once. Target.* and Fetch.* are served by the
-  # browser process (a recovery navigation's request can pause in Fetch, so gating it
-  # would stall the recovery), and a navigation is what brings the renderer back.
-  # Other domains may answer too (Network.getCookies does), but which do is Chrome's
-  # internals; Runtime, DOM and Input hang, so the gate stays closed by default.
+  # would only time out: it fails at once. A navigation is what brings the renderer back.
   defp crash_gated?(state, method, session_id) do
     is_map_key(state.crashed, session_id) and method not in @recovering_methods and
-      not String.starts_with?(method, ["Target.", "Fetch."])
+      not browser_served?(method)
   end
+
+  # Served by the browser process, so a crash neither refuses nor fails them (a recovery
+  # navigation's request can pause in Fetch). Other domains may answer too
+  # (Network.getCookies does), but which do is Chrome's internals; Runtime, DOM and
+  # Input hang, so only these two are trusted.
+  defp browser_served?(method), do: String.starts_with?(method, ["Target.", "Fetch."])
 
   # Only a navigation Chrome accepted brings up a new renderer; one it rejected (an
   # invalid URL, an errorText) leaves the crashed one in place.
@@ -683,13 +686,15 @@ defmodule CDPEx.Connection do
 
   defp fail_detached_session(state, _method, _params), do: state
 
-  # Likewise a crashed renderer: nothing in flight on it is answered and no event a
-  # waiter is parked for comes until a navigation brings up a new one.
+  # Likewise a crashed renderer: nothing it serves in flight is answered and no event a
+  # waiter is parked for comes until a navigation brings up a new one. A navigation in
+  # flight fails too, unlike a later one: Chrome aborts it (net::ERR_ABORTED, measured),
+  # and :target_crashed names the cause.
   defp track_crash(%{page_socket?: false} = state, "Inspector.targetCrashed", nil), do: state
 
   defp track_crash(state, "Inspector.targetCrashed", sid) do
     state = %{state | crashed: Map.put(state.crashed, sid, true)}
-    fail_session(state, sid, {:error, :target_crashed})
+    fail_session(state, sid, {:error, :target_crashed}, &(not browser_served?(&1)))
   end
 
   # A new renderer is up, whoever brought it: our navigation, another client's reload,
@@ -699,8 +704,12 @@ defmodule CDPEx.Connection do
 
   defp track_crash(state, _method, _sid), do: state
 
-  defp fail_session(state, sid, reason) do
-    {gone, pending} = Map.split_with(state.pending, fn {_id, entry} -> elem(entry, 3) == sid end)
+  defp fail_session(state, sid, reason, fails? \\ fn _method -> true end) do
+    {gone, pending} =
+      Map.split_with(state.pending, fn {_id, {_from, method, _timer, entry_sid}} ->
+        entry_sid == sid and fails?.(method)
+      end)
+
     {dead, waiters} = Enum.split_with(state.waiters, fn waiter -> elem(waiter, 1) == sid end)
 
     Enum.each(gone, fn {_id, {from, _method, timer, _sid}} ->

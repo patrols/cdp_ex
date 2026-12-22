@@ -233,6 +233,34 @@ defmodule CDPEx.ConnectionTest do
       assert {:ok, %{"who" => "S2"}} = Task.await(kept, 1_000)
     end
 
+    test "Target.* and Fetch.* calls in flight at the crash still get Chrome's reply", %{
+      conn: conn,
+      fake: fake
+    } do
+      methods = ["Fetch.enable", "Target.getTargetInfo", "Page.navigate", "Runtime.evaluate"]
+
+      tasks =
+        for method <- methods, into: %{} do
+          task = Task.async(fn -> Connection.call(conn, method, %{}, 5_000, session_id: "S1") end)
+          assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => ^method}}, 2_000
+          {method, {task, id}}
+        end
+
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+
+      for method <- ["Page.navigate", "Runtime.evaluate"] do
+        {task, _id} = tasks[method]
+        assert {:error, :target_crashed} = Task.await(task, 1_000)
+      end
+
+      for method <- ["Fetch.enable", "Target.getTargetInfo"] do
+        {task, id} = tasks[method]
+        refute Task.yield(task, 0)
+        FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{"method":"#{method}"}}))
+        assert {:ok, %{"method" => ^method}} = Task.await(task, 1_000)
+      end
+    end
+
     test "a later call fails at once, unsent, until a navigation goes through", %{
       conn: conn,
       fake: fake
