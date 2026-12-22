@@ -9,6 +9,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.15.0] - 2026-12-22
 
 ### Changed
+- `CDPEx.error_reason/0` gains two members, both classified `:transient`: `:target_crashed` (a page whose renderer crashed; #156) and `{:launch_crashed, reason}` (a `CDPEx.Pool` launch task that crashed or returned something unexpected; #159). An exhaustive `case` over error reasons needs clauses for them.
 - The process that watches a navigation wait is labelled `{:cdp_page_helper, :target_watch, target_id}` (was `:detach_watch`) and now runs for `:dedicated` pages too, to catch a renderer crash (#156).
 - `:proxy` rejects two inputs that used to put credentials on Chrome's command line or drop them: a URL with a path, query or fragment (usually an unencoded `/`, `?` or `#` in the password, which made it misparse and launch without auth) returns `{:invalid_proxy, {:malformed_url, _}}`, and a keyword or map `:server` containing `@` returns `{:invalid_proxy, :userinfo_in_server}`. A trailing `/` is still accepted (#157).
 - A keyword or map `:proxy` with only one of `:username` and `:password` returns `{:invalid_proxy, :incomplete_credentials}`, and one whose `:username` or `:password` isn't a string `{:invalid_proxy, {:invalid_credentials, :username | :password}}`, instead of launching through the proxy without auth. Neither echoes the values. Both absent, `nil` or `""` is still an open proxy (#158).
