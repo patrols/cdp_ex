@@ -296,6 +296,27 @@ defmodule CDPEx.PoolTest do
     refute error.message =~ "pool-lo-s3cret"
   end
 
+  test "pool options that aren't a keyword list raise without echoing them" do
+    launch_opts = [proxy: "http://u:pool-opts-s3cret@host:1"]
+
+    for {opts, got} <- [
+          {%{launch_opts: launch_opts}, "type map"},
+          {[{"launch_opts", launch_opts}], "a list with non-keyword entries"}
+        ],
+        fun <- [&Pool.start_link/1, &Pool.child_spec/1] do
+      {error, stacktrace} =
+        try do
+          fun.(opts)
+          flunk("expected an ArgumentError")
+        rescue
+          error in ArgumentError -> {error, __STACKTRACE__}
+        end
+
+      assert error.message == "invalid pool options (expected a keyword list, got #{got})"
+      refute Exception.format(:error, error, stacktrace) =~ "pool-opts-s3cret"
+    end
+  end
+
   test "a :proxy in launch_opts stays out of the pool's state and crash report" do
     test = self()
     proxy = "http://pool-user:pool-s3cret@127.0.0.1:9"
