@@ -13,8 +13,8 @@ defmodule CDPEx.Proxy do
   credentials verbatim, so prefer it when a password contains reserved characters.
 
   Credentials never go on Chrome's command line, so a URL with a path, query or
-  fragment (usually an unencoded `/`, `?` or `#` in the password) and a keyword-form
-  `:server` containing `@` are rejected with `{:error, {:invalid_proxy, _}}`.
+  fragment (usually an unencoded `/`, `?` or `#` in the password) and a keyword or
+  map `:server` containing `@` are rejected with `{:error, {:invalid_proxy, _}}`.
 
   See the `:proxy` option on `CDPEx.launch/1`.
   """

@@ -928,7 +928,7 @@ defmodule CDPEx.ConnectionTest do
     assert_receive {:DOWN, ^ref, :process, ^conn, {:shutdown, {:ws_closed, _}}}, 2_000
   end
 
-  describe "crash report" do
+  describe "format_status/1 redaction" do
     test "omits the params of a Fetch.continueWithAuth call it crashed handling", %{
       conn: conn
     } do
@@ -949,6 +949,30 @@ defmodule CDPEx.ConnectionTest do
       assert log =~ ":redacted"
       refute log =~ "cpw-x9"
       refute log =~ "cu-x9"
+    end
+
+    test "with :sys debug logging on, a logged Fetch.continueWithAuth call omits its params", %{
+      conn: conn,
+      fake: fake
+    } do
+      :ok = :sys.log(conn, true)
+      creds = %{"response" => "ProvideCredentials", "username" => "lu-x9", "password" => "lpw-x9"}
+      params = %{"requestId" => "R1", "authChallengeResponse" => creds}
+      call = Task.async(fn -> Connection.call(conn, "Fetch.continueWithAuth", params) end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Fetch.continueWithAuth"}},
+                     2_000
+
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{}}))
+      assert {:ok, %{}} = Task.await(call)
+
+      # The last element is the formatted status; the raw sys debug term ahead of it is
+      # OTP's and can't be redacted.
+      {:status, _pid, _module, items} = :sys.get_status(conn)
+      formatted = inspect(List.last(items), limit: :infinity, printable_limit: :infinity)
+      assert formatted =~ ":redacted"
+      refute formatted =~ "lpw-x9"
+      refute formatted =~ "lu-x9"
     end
   end
 

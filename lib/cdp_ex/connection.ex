@@ -388,19 +388,38 @@ defmodule CDPEx.Connection do
     end
   end
 
-  # A crash report prints the request being handled (unwrapped, no :"$gen_call"), and a
-  # Fetch.continueWithAuth one carries the login. Needs OTP 25+, and covers only that
-  # request, not one still queued in the mailbox (shown by SASL reports, if enabled).
-  # GenServer declares format_status/1 only from Elixir 1.17.
+  # A Fetch.continueWithAuth request carries the login. A crash report prints the request
+  # being handled (unwrapped) and any :sys debug log (wrapped in :"$gen_call"). Needs OTP
+  # 25+. Not covered: a request still queued in the mailbox, and the raw debug term
+  # :sys.get_status/1 returns ahead of the formatted status. GenServer declares
+  # format_status/1 only from Elixir 1.17.
   if {:format_status, 1} in GenServer.behaviour_info(:callbacks), do: @impl(true)
   @doc false
-  def format_status(
-        %{message: {:cdp_call, "Fetch.continueWithAuth", _params, timeout, sid}} = status
-      ) do
-    %{status | message: {:cdp_call, "Fetch.continueWithAuth", :redacted, timeout, sid}}
+  def format_status(status) do
+    status
+    |> update_present(:message, &redact_auth_call/1)
+    |> update_present(:log, fn
+      log when is_list(log) -> Enum.map(log, &redact_log_event/1)
+      other -> other
+    end)
   end
 
-  def format_status(status), do: status
+  defp update_present(map, key, fun) do
+    case map do
+      %{^key => value} -> %{map | key => fun.(value)}
+      _ -> map
+    end
+  end
+
+  defp redact_auth_call({:cdp_call, "Fetch.continueWithAuth", _params, timeout, sid}),
+    do: {:cdp_call, "Fetch.continueWithAuth", :redacted, timeout, sid}
+
+  defp redact_auth_call(request), do: request
+
+  defp redact_log_event({:in, {:"$gen_call", from, request}}),
+    do: {:in, {:"$gen_call", from, redact_auth_call(request)}}
+
+  defp redact_log_event(event), do: event
 
   @impl true
   def handle_call({:cdp_call, method, params, timeout, session_id}, from, state) do
