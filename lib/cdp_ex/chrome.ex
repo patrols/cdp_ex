@@ -7,6 +7,18 @@ defmodule CDPEx.Chrome do
   `DevToolsActivePort` file), and returns a handle. `stop/1` kills the process
   and removes the temp profile.
 
+  On Unix, Chrome runs under a small `/bin/sh` watchdog that kills it when the
+  Port's stdin closes, so Chrome doesn't outlive the VM even when the VM exits
+  without running `terminate/2` (`System.halt/1`, `kill -9`, the OOM killer).
+  Chrome still has the Port's OS pid. Nothing in the dead VM removes the temp
+  profile dir in that case; the next launch on the host sweeps it.
+
+  On Linux the watchdog kills only while Chrome is still its parent. macOS has no
+  `/proc` to check that, so there its `kill -9` also fires after a normal stop,
+  when the pid it targets may already belong to another process. The window is
+  small (`stop/1` kills Chrome before closing the Port, and macOS hands out pids
+  in sequence), but it is not zero.
+
   The argument and discovery helpers (`build_args/2`, `default_args/2`,
   `resolve_binary/1`) are pure and unit-testable without launching anything.
 
@@ -46,6 +58,37 @@ defmodule CDPEx.Chrome do
   import Bitwise, only: [band: 2]
 
   @launch_timeout 15_000
+
+  # On Unix, Chrome is started through this /bin/sh script rather than directly, so
+  # it can't outlive the VM. `terminate/2` reaps Chrome on every exit path inside a
+  # running VM, but nothing runs when the VM itself goes away (`System.halt/1`, a
+  # crashing script, `kill -9`, the OOM killer), and Chrome ignores its stdin, so the
+  # Port closing doesn't stop it either. The script starts a background watchdog
+  # that blocks reading the Port's stdin, then execs Chrome in its own place, so
+  # Chrome keeps the Port's OS pid (`kill/1`, `await_exit/2` and the process label
+  # are unchanged). The OS closes that pipe when the VM exits, however it exits;
+  # the watchdog's read then returns and it kill -9s Chrome. On a normal stop it
+  # fires after `stop/1` already killed Chrome, whose pid may have been reused by
+  # then. So on Linux the watchdog kills only while its parent in /proc/self/stat is
+  # still `$$` (Chrome); once Chrome is gone it has been reparented and exits.
+  # Without /proc (macOS) it kills unconditionally.
+  #
+  # fd 3 carries stdin into the watchdog because POSIX shells give a background
+  # job /dev/null as stdin. The watchdog drops stdout/stderr so it doesn't hold the
+  # Port open after Chrome exits (the exit status only arrives once they close), and
+  # Chrome gets fd 3 closed. Nothing may ever write to Chrome's Port: a newline
+  # would end the watchdog's read. The shell's $0 is @watchdog_name, which prefixes
+  # its own error if the exec fails, so exit_reason/2 can tell that apart from
+  # Chrome (or a wrapper script) exiting 126/127 by itself.
+  @watchdog ~S{exec 3<&0; (read -r _ <&3; if [ -r /proc/self/stat ]; then read -r _ _ _ p _ </proc/self/stat; [ "$p" = $$ ] || exit 0; fi; kill -9 $$) >/dev/null 2>&1 & b=$1; shift; exec "$b" "$@" 3<&-}
+  @watchdog_name "cdp_ex-watchdog"
+
+  # Fresh names to try when a temp profile dir already exists (see create_temp_profile_dir/2).
+  @temp_dir_attempts 10
+
+  # The file in a temp profile dir that names its creator (see owner_id/0).
+  @owner_marker ".cdp_ex_owner"
+
   # How often to poll the DevToolsActivePort file while waiting for readiness, so
   # a fast-ready Chrome returns promptly and @launch_timeout acts as a ceiling.
   @devtools_poll_interval 150
@@ -136,8 +179,7 @@ defmodule CDPEx.Chrome do
   def default_launch_timeout, do: @launch_timeout
 
   defp do_launch(binary, opts) do
-    with {:ok, user_data_dir, owns?} <- resolve_user_data_dir(opts),
-         :ok <- make_profile_dir(user_data_dir),
+    with {:ok, user_data_dir, owns?} <- prepare_user_data_dir(opts),
          {:ok, port} <- open_port(binary, build_args(user_data_dir, opts), user_data_dir, owns?) do
       await_launch(port, user_data_dir, owns?, Keyword.get(opts, :launch_timeout, @launch_timeout))
     end
@@ -156,8 +198,15 @@ defmodule CDPEx.Chrome do
   # `:original`. badarg is a caller bug that validate_opts!/1 normally stops first, so it
   # keeps raising as a safety net; a full port table is a runtime failure like a refused spawn.
   defp open_port(binary, args, user_data_dir, owns?) do
+    {executable, argv} = spawn_command(binary, args)
+
     {:ok,
-     Port.open({:spawn_executable, binary}, [:binary, :stderr_to_stdout, :exit_status, args: args])}
+     Port.open({:spawn_executable, executable}, [
+       :binary,
+       :stderr_to_stdout,
+       :exit_status,
+       args: argv
+     ])}
   rescue
     error ->
       if owns?, do: remove_dir(user_data_dir)
@@ -167,6 +216,19 @@ defmodule CDPEx.Chrome do
         %ErlangError{original: reason} -> {:error, {:launch_failed, {:spawn, reason}}}
         _ -> reraise error, __STACKTRACE__
       end
+  end
+
+  @doc false
+  # The executable and argv the Port spawns for `binary` + `args`: Chrome under the
+  # @watchdog script on Unix, Chrome itself on Windows (no /bin/sh there). The binary
+  # is expanded because sh's exec looks a slash-less name up on PATH, where
+  # spawn_executable (and executable?/1) resolve it against the cwd.
+  @spec spawn_command(String.t(), [String.t()]) :: {String.t(), [String.t()]}
+  def spawn_command(binary, args) do
+    case :os.type() do
+      {:win32, _} -> {binary, args}
+      _ -> {"/bin/sh", ["-c", @watchdog, @watchdog_name, Path.expand(binary) | args]}
+    end
   end
 
   defp await_launch(port, user_data_dir, owns?, timeout) do
@@ -322,12 +384,155 @@ defmodule CDPEx.Chrome do
     end
   end
 
-  defp resolve_user_data_dir(opts) do
+  defp prepare_user_data_dir(opts) do
     case {Keyword.get(opts, :user_data_dir), System.tmp_dir()} do
-      {nil, nil} -> {:error, {:launch_failed, {:user_data_dir, :no_tmp_dir}}}
-      {nil, tmp} -> {:ok, Path.join(tmp, "cdp_ex-#{System.unique_integer([:positive])}"), true}
-      {dir, _tmp} -> {:ok, dir, false}
+      {nil, nil} ->
+        {:error, {:launch_failed, {:user_data_dir, :no_tmp_dir}}}
+
+      {nil, tmp} ->
+        owner = owner_id()
+
+        with {:ok, dir, true} <- create_temp_profile_dir(tmp, &temp_profile_name/0, owner) do
+          :ok = sweep_stale_profile_dirs(tmp, owner: owner, uid: dir_uid(dir))
+          {:ok, dir, true}
+        end
+
+      {dir, _tmp} ->
+        with :ok <- make_profile_dir(dir), do: {:ok, dir, false}
     end
+  end
+
+  @doc false
+  # Creates a fresh profile dir under `tmp` and returns `{:ok, dir, true}`.
+  #
+  # `System.unique_integer/1` is unique only within one VM, and every VM starts
+  # from the same small numbers, so the OS pid goes into the name too: two VMs on
+  # one host, or a VM restarted after a crash, must not share a profile. The dir
+  # is created with `File.mkdir/1`, not `mkdir_p`, so an existing dir (left by a
+  # crashed VM whose OS pid was recycled) is never reused: Chrome would refuse
+  # it with a `SingletonLock` error while its old owner still runs, and our
+  # `stop/1` would delete a dir that isn't ours. `next_name` is injectable for tests.
+  @spec create_temp_profile_dir(String.t(), (-> String.t()), String.t() | nil) ::
+          {:ok, String.t(), true} | {:error, {:launch_failed, {:user_data_dir, term()}}}
+  def create_temp_profile_dir(tmp, next_name \\ &temp_profile_name/0, owner \\ owner_id()),
+    do: create_temp_profile_dir(tmp, next_name, owner, @temp_dir_attempts)
+
+  defp create_temp_profile_dir(_tmp, _next_name, _owner, 0),
+    do: {:error, {:launch_failed, {:user_data_dir, :eexist}}}
+
+  defp create_temp_profile_dir(tmp, next_name, owner, attempts) do
+    dir = Path.join(tmp, next_name.())
+
+    case File.mkdir(dir) do
+      :ok ->
+        # Best-effort: a dir without the marker is never swept, which is safe.
+        _ = if owner, do: File.write(Path.join(dir, @owner_marker), owner)
+        {:ok, dir, true}
+
+      {:error, :eexist} ->
+        create_temp_profile_dir(tmp, next_name, owner, attempts - 1)
+
+      {:error, posix} ->
+        {:error, {:launch_failed, {:user_data_dir, posix}}}
+    end
+  end
+
+  # Elixir has no getuid/0: the uid of the dir this VM just created stands in for ours.
+  defp dir_uid(dir) do
+    case File.lstat(dir) do
+      {:ok, %File.Stat{uid: uid}} -> uid
+      {:error, _} -> nil
+    end
+  end
+
+  defp temp_profile_name, do: "cdp_ex-#{System.pid()}-#{System.unique_integer([:positive])}"
+
+  @doc false
+  # Who created a temp profile dir, as far as `kill -0` can see: host name and pid
+  # namespace. VMs sharing a temp dir across containers or hosts can't judge each
+  # other's pids, so the sweep only trusts a marker equal to its own. Without /proc
+  # (macOS) the namespace is "none". `nil` if the host name can't be read: then no
+  # marker is written and nothing is swept, rather than failing the launch.
+  @spec owner_id() :: String.t() | nil
+  def owner_id do
+    {:ok, host} = :inet.gethostname()
+
+    pidns =
+      case File.read_link("/proc/self/ns/pid") do
+        {:ok, ns} -> ns
+        {:error, _} -> "none"
+      end
+
+    "#{host}\n#{pidns}\n"
+  rescue
+    _ -> nil
+  end
+
+  @doc false
+  # Removes the temp profile dirs under `tmp` left by VMs that died without running
+  # `terminate/2` (`kill -9`, the OOM killer): the watchdog kills their Chrome, but
+  # nothing removes the dir. A dir is removed only if its name is exactly
+  # `cdp_ex-<os_pid>-<n>` (see temp_profile_name/0), it is a real dir (not a
+  # symlink), `kill -0` says no process `<os_pid>` exists, and its owner marker
+  # (see owner_id/0) says it was made on this host in this pid namespace, where that
+  # `kill -0` means something. A live pid, this VM's own, a missing or foreign marker,
+  # or any doubt (`kill` missing, `EPERM`, Windows) keeps the dir. If the OS has reused
+  # a dead VM's pid, its dir is kept too: safe, but incomplete. The dir and a small
+  # regular-file marker must belong to `:uid` (this VM's user), so another user's
+  # entries in a shared /tmp are never read or removed, and a FIFO or device marker
+  # can't block the read. Without `:uid` nothing is swept. `:pid_gone?` is for tests.
+  #
+  # The free checks (name, lstat, marker) run first, so `kill -0` forks only for a
+  # dir the sweep would remove; dirs it keeps cost no process spawn on each launch.
+  #
+  # Best-effort: always returns `:ok`, so a dir that can't be listed or removed
+  # never fails the launch.
+  @spec sweep_stale_profile_dirs(String.t(), keyword()) :: :ok
+  def sweep_stale_profile_dirs(tmp, opts \\ []) do
+    _ =
+      with false <- match?({:win32, _}, :os.type()),
+           owner when is_binary(owner) <- Keyword.get_lazy(opts, :owner, &owner_id/0),
+           uid when is_integer(uid) <- Keyword.get(opts, :uid),
+           {:ok, names} <- File.ls(tmp) do
+        pid_gone? = Keyword.get(opts, :pid_gone?, &os_pid_gone?/1)
+        own = System.pid()
+
+        names
+        |> Enum.flat_map(&stale_candidate(&1, own))
+        |> Enum.filter(fn {_pid, name} -> owned_dir?(Path.join(tmp, name), owner, uid) end)
+        |> Enum.group_by(fn {pid, _name} -> pid end, fn {_pid, name} -> name end)
+        |> Enum.each(fn {pid, pid_names} -> remove_if_gone(tmp, pid, pid_names, pid_gone?) end)
+      end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp stale_candidate(name, own) do
+    case Regex.run(~r/\Acdp_ex-([1-9][0-9]*)-[1-9][0-9]*\z/, name) do
+      [_, ^own] -> []
+      [_, pid] -> [{pid, name}]
+      nil -> []
+    end
+  end
+
+  defp owned_dir?(dir, owner, uid) do
+    marker = Path.join(dir, @owner_marker)
+
+    with {:ok, %File.Stat{type: :directory, uid: ^uid}} <- File.lstat(dir),
+         {:ok, %File.Stat{type: :regular, uid: ^uid, size: size}} when size <= 1024 <-
+           File.lstat(marker),
+         {:ok, ^owner} <- File.read(marker) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  # File.rm_rf/1 removes a symlink swapped in since owned_dir?/3, not its target.
+  defp remove_if_gone(tmp, pid, names, pid_gone?) do
+    if pid_gone?.(pid), do: Enum.each(names, &File.rm_rf(Path.join(tmp, &1))), else: :ok
   end
 
   # ── DevTools URL discovery ──────────────────────────────────────────────────
@@ -354,7 +559,7 @@ defmodule CDPEx.Chrome do
           end
 
         {^port, {:exit_status, status}} ->
-          {:error, {:chrome_exited, status, String.slice(buffer, 0, 500)}}
+          {:error, exit_reason(status, buffer)}
       after
         # A bounded tick (never past the deadline): try the file, else keep
         # waiting and accumulating stderr. Only the `remaining <= 0` branch above
@@ -365,6 +570,25 @@ defmodule CDPEx.Chrome do
             {:error, _} -> await_debug_url(port, dir, buffer, deadline)
           end
       end
+    end
+  end
+
+  @doc false
+  # A failed exec under the @watchdog script is the only output that starts with
+  # @watchdog_name; report it as the spawn failure it is, the shape Port.open's
+  # exception gives a direct spawn. Exit codes vary by shell (macOS's bash exits 126
+  # for a missing file), so the posix comes from the message where it can.
+  @spec exit_reason(integer(), String.t()) :: launch_error()
+  def exit_reason(status, buffer) do
+    cond do
+      not String.starts_with?(buffer, @watchdog_name <> ":") ->
+        {:chrome_exited, status, String.slice(buffer, 0, 500)}
+
+      status == 127 or buffer =~ ~r/not found|No such file/ ->
+        {:launch_failed, {:spawn, :enoent}}
+
+      true ->
+        {:launch_failed, {:spawn, :eacces}}
     end
   end
 
@@ -437,6 +661,19 @@ defmodule CDPEx.Chrome do
           {_, 0} -> true
           _ -> false
         end
+    end
+  rescue
+    _ -> false
+  end
+
+  # True only when `kill -0` fails with "No such process" (ESRCH). Unlike
+  # os_alive?/1, any other outcome counts as alive: EPERM means the process exists
+  # under another user, and a missing `kill` proves nothing. The locale is pinned
+  # so the message can be matched.
+  defp os_pid_gone?(os_pid) do
+    case System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true, env: [{"LC_ALL", "C"}]) do
+      {_, 0} -> false
+      {output, _} -> output =~ "No such process"
     end
   rescue
     _ -> false
