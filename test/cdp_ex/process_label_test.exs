@@ -197,6 +197,22 @@ defmodule CDPEx.ProcessLabelTest do
 
       Task.shutdown(task, :brutal_kill)
     end
+
+    test "a dedicated page's navigation wait runs the same watcher, for the crash" do
+      Process.flag(:trap_exit, true)
+      {:ok, server} = FakeCDP.start()
+      {:ok, conn} = Connection.start_link(server.url)
+      assert_receive {:fake_cdp_connected, _fake}, 2_000
+      on_exit(fn -> close_quietly(conn) end)
+
+      page = %Page{browser: self(), conn: conn, target_id: "TARGET-4", session_id: nil}
+      task = Task.async(fn -> Page.wait_for_navigation(page, timeout: 2_000) end)
+
+      watcher = await_subscriber(conn, "Inspector.targetCrashed")
+      assert label_of(watcher) == {:cdp_page_helper, :target_watch, "TARGET-4"}
+
+      Task.shutdown(task, :brutal_kill)
+    end
   end
 
   describe "CDPEx.Fetch" do

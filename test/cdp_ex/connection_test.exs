@@ -282,11 +282,14 @@ defmodule CDPEx.ConnectionTest do
       end
     end
 
-    test "Target.* and Page.navigateToHistoryEntry are still sent", %{conn: conn, fake: fake} do
+    test "Target.*, Fetch.* and Page.navigateToHistoryEntry are still sent", %{
+      conn: conn,
+      fake: fake
+    } do
       FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
       await_crashed(conn, "S1")
 
-      for method <- ["Target.getTargetInfo", "Page.navigateToHistoryEntry"] do
+      for method <- ["Target.getTargetInfo", "Fetch.continueRequest", "Page.navigateToHistoryEntry"] do
         call = Task.async(fn -> Connection.call(conn, method, %{}, 5_000, session_id: "S1") end)
         assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => ^method}}, 2_000
         FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{}}))
@@ -296,18 +299,60 @@ defmodule CDPEx.ConnectionTest do
       refute Connection.crashed?(conn, "S1", 1_000)
     end
 
-    test "a waiter registered on a crashed session fails at once", %{conn: conn, fake: fake} do
+    test "a waiter registered while crashed is kept for the recovering navigation's event", %{
+      conn: conn,
+      fake: fake
+    } do
       FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
       await_crashed(conn, "S1")
 
-      assert {:error, :target_crashed} =
-               Connection.await_event(conn, fn _ -> true end, 5_000, session_id: "S1")
+      registered = waiter_count(conn)
 
-      assert {:ok, ref} =
-               Connection.await_event_async(conn, fn _ -> true end, 5_000, session_id: "S1")
+      waiter =
+        Task.async(fn ->
+          Connection.await_event(conn, &(&1["name"] == "load"), 5_000, session_id: "S1")
+        end)
 
-      assert_receive {:cdp_await, ^ref, {:error, :target_crashed}}, 1_000
-      assert waiter_count(conn) == 0
+      await_waiter(conn, registered)
+
+      nav =
+        Task.async(fn -> Connection.call(conn, "Page.navigate", %{}, 5_000, session_id: "S1") end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Page.navigate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"sessionId":"S1","result":{"frameId":"F"}}))
+      assert {:ok, _} = Task.await(nav, 1_000)
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Page.lifecycleEvent","sessionId":"S1","params":{"name":"load"}})
+      )
+
+      assert {:ok, %{"name" => "load"}} = Task.await(waiter, 1_000)
+    end
+
+    test "Inspector.targetReloadedAfterCrash ends the crashed state", %{conn: conn, fake: fake} do
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","sessionId":"S1","params":{}}))
+      await_crashed(conn, "S1")
+
+      FakeCDP.send_text(
+        fake,
+        ~s({"method":"Inspector.targetReloadedAfterCrash","sessionId":"S1","params":{}})
+      )
+
+      assert eventually(fn -> not Connection.crashed?(conn, "S1", 1_000) end)
+    end
+
+    test "a crash without a session id on a browser socket changes nothing", %{
+      conn: conn,
+      fake: fake
+    } do
+      task = Task.async(fn -> Connection.call(conn, "Target.getTargets", %{}, 5_000) end)
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Target.getTargets"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","params":{}}))
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{"targetInfos":[]}}))
+
+      assert {:ok, %{"targetInfos" => []}} = Task.await(task, 1_000)
+      refute Connection.crashed?(conn, nil, 1_000)
     end
 
     test "Page.reload also goes through", %{conn: conn, fake: fake} do
@@ -323,7 +368,13 @@ defmodule CDPEx.ConnectionTest do
       refute is_map_key(:sys.get_state(conn).crashed, "S1")
     end
 
-    test "on a page's own connection the crash carries no session id", %{conn: conn, fake: fake} do
+    test "on a page's own connection the crash carries no session id" do
+      {:ok, server} = FakeCDP.start()
+      page_url = String.replace(server.url, "/devtools/browser/fake", "/devtools/page/T")
+      {:ok, conn} = Connection.start_link(page_url)
+      assert_receive {:fake_cdp_connected, fake}, 2_000
+      on_exit(fn -> close_quietly(conn) end)
+
       task = Task.async(fn -> Connection.call(conn, "Runtime.evaluate", %{}, 5_000) end)
       assert_receive {:fake_cdp_recv, ^fake, %{"method" => "Runtime.evaluate"}}, 2_000
       FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","params":{}}))
@@ -876,6 +927,12 @@ defmodule CDPEx.ConnectionTest do
   end
 
   defp waiter_count(conn), do: length(:sys.get_state(conn).waiters)
+
+  defp close_quietly(conn) do
+    if Process.alive?(conn), do: Connection.close(conn)
+  catch
+    :exit, _ -> :ok
+  end
 
   defp eventually(fun, retries \\ 100) do
     cond do

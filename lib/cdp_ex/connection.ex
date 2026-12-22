@@ -53,8 +53,11 @@ defmodule CDPEx.Connection do
     all_subscribers: %{},
     monitors: %{},
     waiters: [],
+    # A page's own socket (`/devtools/page/…`) rather than a browser one: only there
+    # does a crash without a session id mean this connection's renderer.
+    page_socket?: false,
     # Session ids (nil on a page's own connection) whose renderer crashed and that
-    # have not been navigated since (see fail_crashed_session/3 and crash_gated?/3).
+    # have not been navigated since (see track_crash/3 and crash_gated?/3).
     crashed: %{},
     ws_send_error: nil
   ]
@@ -110,9 +113,10 @@ defmodule CDPEx.Connection do
   When Chrome reports `Inspector.targetCrashed` for a session (or, on a page's own
   connection, for the page), its calls in flight and its `await_event/4` waiters
   return `{:error, :target_crashed}`, and so does every later call on it, unsent,
-  until a `Page.navigate`, `Page.reload` or `Page.navigateToHistoryEntry` succeeds
-  and so brings up a new renderer. Those three, and `Target.*` calls (answered by the
-  browser, not the renderer), are still sent while it is crashed.
+  until a `Page.navigate`, `Page.reload` or `Page.navigateToHistoryEntry` succeeds or
+  Chrome reports `Inspector.targetReloadedAfterCrash`. Those three, and `Target.*` and
+  `Fetch.*` calls (served by the browser, not the renderer), are still sent while it
+  is crashed.
   """
   @spec call(GenServer.server(), String.t(), map(), timeout(), keyword()) ::
           {:ok, map()} | {:error, call_error()}
@@ -206,8 +210,9 @@ defmodule CDPEx.Connection do
   a waiter returns `{:error, {:session_closed, sid}}` if the session detaches while
   it waits; one registered after the detach has nothing to end it and times out
   (a `call/5` on the session first will tell you it is gone). A waiter whose
-  renderer crashes, or is registered while it is crashed, returns
-  `{:error, :target_crashed}` (see `call/5`).
+  renderer crashes while it waits returns `{:error, :target_crashed}` (see `call/5`).
+  One registered while the renderer is crashed is kept, so it can await the event of
+  the navigation that recovers the page; without one it times out.
 
   Keep `matcher` fast and side-effect-free: it runs inside the connection process
   for each candidate event, so a slow or blocking matcher stalls the socket — and,
@@ -323,7 +328,8 @@ defmodule CDPEx.Connection do
       # linked process down (aborting the connect); post-handshake we trap so an
       # owner exit stops us cleanly via the {:EXIT, _, _} handler + terminate/2.
       Process.flag(:trap_exit, true)
-      {:ok, %__MODULE__{conn: conn, ref: ref, websocket: websocket}}
+      page_socket? = String.starts_with?(path, "/devtools/page/")
+      {:ok, %__MODULE__{conn: conn, ref: ref, websocket: websocket, page_socket?: page_socket?}}
     else
       {:error, reason} -> stop_init({:ws_connect, reason})
       {:error, _conn, reason} -> stop_init({:ws_upgrade, reason})
@@ -429,22 +435,9 @@ defmodule CDPEx.Connection do
     {:reply, :ok, demonitor_if_orphaned(state, pid)}
   end
 
-  # A crashed renderer sends no event until it is navigated, so such a waiter would
-  # only time out.
-  def handle_call({:await_event, _matcher, _timeout, session_id}, _from, state)
-      when is_map_key(state.crashed, session_id) do
-    {:reply, {:error, :target_crashed}, state}
-  end
-
   def handle_call({:await_event, matcher, timeout, session_id}, from, state) do
     timer = arm_timeout({:waiter_timeout, from}, timeout)
     {:noreply, %{state | waiters: [{matcher, session_id, from, timer} | state.waiters]}}
-  end
-
-  def handle_call({:await_event_async, _matcher, _timeout, session_id, ref}, _from, state)
-      when is_map_key(state.crashed, session_id) do
-    reply_waiter({:async, ref}, {:error, :target_crashed})
-    {:reply, :ok, state}
   end
 
   def handle_call({:await_event_async, matcher, timeout, session_id, ref}, _from, state) do
@@ -610,13 +603,14 @@ defmodule CDPEx.Connection do
   end
 
   # Chrome queues a call to a crashed renderer until a new document replaces it, so it
-  # would only time out: it fails at once. Target.* is answered by the browser itself,
-  # and a navigation is what brings the renderer back. Other domains may answer too
-  # (Network.getCookies does), but which do is Chrome's internals; Runtime, DOM and
-  # Input hang, so the gate stays closed by default.
+  # would only time out: it fails at once. Target.* and Fetch.* are served by the
+  # browser process (a recovery navigation's request can pause in Fetch, so gating it
+  # would stall the recovery), and a navigation is what brings the renderer back.
+  # Other domains may answer too (Network.getCookies does), but which do is Chrome's
+  # internals; Runtime, DOM and Input hang, so the gate stays closed by default.
   defp crash_gated?(state, method, session_id) do
     is_map_key(state.crashed, session_id) and method not in @recovering_methods and
-      not String.starts_with?(method, "Target.")
+      not String.starts_with?(method, ["Target.", "Fetch."])
   end
 
   # Only a navigation Chrome accepted brings up a new renderer; one it rejected (an
@@ -641,7 +635,7 @@ defmodule CDPEx.Connection do
   defp dispatch_event(method, session_id, params, state) do
     state
     |> fail_detached_session(method, params)
-    |> fail_crashed_session(method, session_id)
+    |> track_crash(method, session_id)
     |> notify_waiters(session_id, params)
     |> notify_subscribers(method, session_id, params)
   end
@@ -659,12 +653,19 @@ defmodule CDPEx.Connection do
 
   # Likewise a crashed renderer: nothing in flight on it is answered and no event a
   # waiter is parked for comes until a navigation brings up a new one.
-  defp fail_crashed_session(state, "Inspector.targetCrashed", sid) do
+  defp track_crash(%{page_socket?: false} = state, "Inspector.targetCrashed", nil), do: state
+
+  defp track_crash(state, "Inspector.targetCrashed", sid) do
     state = %{state | crashed: Map.put(state.crashed, sid, true)}
     fail_session(state, sid, {:error, :target_crashed})
   end
 
-  defp fail_crashed_session(state, _method, _sid), do: state
+  # A new renderer is up, whoever brought it: our navigation, another client's reload,
+  # or a navigation that failed but still committed Chrome's error page.
+  defp track_crash(state, "Inspector.targetReloadedAfterCrash", sid),
+    do: %{state | crashed: Map.delete(state.crashed, sid)}
+
+  defp track_crash(state, _method, _sid), do: state
 
   defp fail_session(state, sid, reason) do
     {gone, pending} = Map.split_with(state.pending, fn {_id, entry} -> elem(entry, 3) == sid end)

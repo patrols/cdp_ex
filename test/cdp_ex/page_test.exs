@@ -41,7 +41,9 @@ defmodule CDPEx.PageTest do
     Process.flag(:trap_exit, true)
 
     {:ok, server} = FakeCDP.start()
-    {:ok, conn} = Connection.start_link(server.url)
+    # A dedicated page's own socket; the :session tests reuse it as a shared one.
+    page_url = String.replace(server.url, "/devtools/browser/fake", "/devtools/page/T")
+    {:ok, conn} = Connection.start_link(page_url)
     assert_receive {:fake_cdp_connected, fake}, 2_000
 
     {:ok, browser} = StubBrowser.start_link(:ok, self())
@@ -776,6 +778,54 @@ defmodule CDPEx.PageTest do
       end
 
       assert {:ok, %Page{}} = Task.await(task, 2_000)
+    end
+  end
+
+  describe "a dedicated page whose renderer crashes mid-wait" do
+    @crash ~s({"method":"Inspector.targetCrashed","params":{}})
+
+    test "navigate/3 returns :target_crashed and its watcher goes", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      task = Task.async(fn -> Page.navigate(page, "http://example.test/", timeout: 5_000) end)
+      wait_until_any_subscribed(conn, "Inspector.targetCrashed")
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Page.navigate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{"frameId":"F","loaderId":"L"}}))
+      FakeCDP.send_text(fake, @crash)
+
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
+      wait_until_subscriber_count_below(conn, "Inspector.targetCrashed", 1)
+    end
+
+    test "navigate/3 with response: true returns :target_crashed", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      task =
+        Task.async(fn ->
+          Page.navigate(page, "http://example.test/", response: true, timeout: 5_000)
+        end)
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => nid, "method" => "Network.enable"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{nid},"result":{}}))
+      wait_until_any_subscribed(conn, "Inspector.targetCrashed")
+
+      assert_receive {:fake_cdp_recv, ^fake, %{"id" => id, "method" => "Page.navigate"}}, 2_000
+      FakeCDP.send_text(fake, ~s({"id":#{id},"result":{"frameId":"F","loaderId":"L"}}))
+      FakeCDP.send_text(fake, @crash)
+
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
+    end
+
+    test "wait_for_navigation/2 returns :target_crashed", %{page: page, conn: conn, fake: fake} do
+      task = Task.async(fn -> Page.wait_for_navigation(page, timeout: 5_000) end)
+      wait_until_any_subscribed(conn, "Inspector.targetCrashed")
+      FakeCDP.send_text(fake, @crash)
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
     end
   end
 

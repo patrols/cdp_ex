@@ -1822,6 +1822,70 @@ defmodule CDPEx.IntegrationTest do
       end
     end
 
+    for transport <- [:dedicated, :session] do
+      test "Page.reload recovers a crashed page (#{transport})", %{fixture: fixture} do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        crash(page)
+        await_crashed(page)
+
+        assert {:ok, _} =
+                 Connection.call(page.conn, "Page.reload", %{}, 5_000, session_id: page.session_id)
+
+        assert :ok = Page.wait_for_selector(page, "#greeting", timeout: 5_000)
+        assert {:ok, 2} = Page.evaluate(page, "1 + 1")
+      end
+    end
+
+    test "an authenticated page recovers with navigate/3", %{fixture: fixture} do
+      auth_url = fixture <> "basic-auth"
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      {:ok, page} = CDPEx.new_page(browser)
+      assert :ok = Page.authenticate(page, "cdpex", "secret")
+      assert {:ok, _} = Page.navigate(page, auth_url, wait_until: :load)
+
+      crash(page)
+      await_crashed(page)
+
+      assert {:ok, _} =
+               Page.navigate(page, auth_url <> "?again", wait_until: :load, timeout: 10_000)
+
+      assert {:ok, "Hello"} = Page.text(page, "#greeting")
+    end
+
+    test "an intercepting page recovers with navigate/3", %{fixture: fixture} do
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      {:ok, page} = CDPEx.new_page(browser)
+      assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+      assert :ok = Page.enable_request_interception(page)
+      conn = page.conn
+
+      crash(page)
+      await_crashed(page)
+
+      again = fixture <> "?again"
+      nav = Task.async(fn -> Page.navigate(page, again, wait_until: :load, timeout: 10_000) end)
+
+      assert_receive {:cdp_event, ^conn, "Fetch.requestPaused",
+                      %{"requestId" => req_id, "request" => %{"url" => ^again}}, _},
+                     5_000
+
+      assert :ok = Page.continue_request(page, req_id)
+      assert {:ok, _} = Task.await(nav, 12_000)
+      assert {:ok, "Hello"} = Page.text(page, "#greeting")
+      assert :ok = Page.disable_request_interception(page)
+    end
+
+    defp await_crashed(page) do
+      assert eventually(fn -> Connection.crashed?(page.conn, page.session_id, 1_000) end, 100),
+             "the renderer never reported its crash"
+    end
+
     # Fire and forget: the call's own outcome is part of the crash under test.
     defp crash(page) do
       spawn(fn ->

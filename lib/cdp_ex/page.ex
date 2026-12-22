@@ -141,7 +141,9 @@ defmodule CDPEx.Page do
 
   Options:
     * `:wait_until` — `:network_almost_idle` (default), `:load`, or `:none`
-    * `:response` — `true` to also return `%{status, url}` (default `false`)
+    * `:response` — `true` to also return `%{status, url}` (default `false`). On a page
+      whose renderer crashed it returns `{:error, :target_crashed}` from the lazy
+      `Network.enable`, before navigating: recover with a plain `navigate/3` first.
     * `:timeout` — overall ceiling in ms (default 30_000); spans the lazy `Network.enable`,
       the event subscription, the navigation, and the readiness/capture wait
   """
@@ -858,8 +860,9 @@ defmodule CDPEx.Page do
   transient CDP error (e.g. the execution context is rebuilding mid-navigation)
   keeps polling; a thrown JS exception is fatal so a bad selector doesn't hide as
   a perpetual no-match, and so is a closed page (`:noproc`, or
-  `{:session_closed, _}` on a `:session` page). Options: `:timeout` (default
-  5_000), `:interval` (poll interval ms, default 100).
+  `{:session_closed, _}` on a `:session` page) or a crashed renderer
+  (`:target_crashed`). Options: `:timeout` (default 5_000), `:interval` (poll
+  interval ms, default 100).
   """
   @spec wait_for_selector(t(), String.t(), keyword()) :: :ok | {:error, term()}
   def wait_for_selector(%__MODULE__{} = page, css, opts \\ []) when is_binary(css) do
@@ -874,9 +877,10 @@ defmodule CDPEx.Page do
   error occurs. A transient CDP error (e.g. the execution context is rebuilding
   mid-navigation) keeps polling; a non-transient one is fatal — including
   `{:error, {:evaluate_exception, _}}` when the expression itself throws, a
-  dropped connection, and a closed page (`:noproc`, or `{:session_closed, _}` on a
-  `:session` page, whose detach Chrome reports as "session not found"). This is
-  the shared error taxonomy behind `wait_for_selector/3`.
+  dropped connection, a closed page (`:noproc`, or `{:session_closed, _}` on a
+  `:session` page, whose detach Chrome reports as "session not found"), and a
+  crashed renderer (`:target_crashed`). This is the shared error taxonomy behind
+  `wait_for_selector/3`.
   Options: `:timeout` (default 5_000), `:interval` (poll interval ms, default 100).
   """
   @spec wait_for_function(t(), String.t(), keyword()) :: :ok | {:error, term()}
