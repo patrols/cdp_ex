@@ -78,6 +78,11 @@ defmodule CDPEx.BrowserTest do
                CDPEx.launch(proxy: ~c"http://user:supersecret@host:8080")
     end
 
+    test "a :proxy with half a login fails the launch instead of dropping auth" do
+      assert {:error, {:invalid_proxy, :incomplete_credentials}} =
+               CDPEx.launch(proxy: [server: "host:8080", password: "half-s3cret"])
+    end
+
     test "rejects :proxy combined with a full :args override (the flag would be dropped)" do
       # :proxy appends --proxy-server to :extra_args, which an :args override discards;
       # arming auth for a proxy Chrome never received is worse than a no-op, so reject.

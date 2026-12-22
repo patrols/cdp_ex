@@ -40,6 +40,7 @@ defmodule CDPEx.Pool do
   alias CDPEx.Browser
   alias CDPEx.Exits
   alias CDPEx.ProcessLabel
+  alias CDPEx.Proxy
   alias CDPEx.Secret
 
   require Logger
@@ -73,6 +74,7 @@ defmodule CDPEx.Pool do
   @doc "Starts a pool. See the moduledoc for options."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
+    validate_pool_opts!(opts)
     {gen_opts, pool_opts} = Keyword.split(opts, [:name])
 
     if !Keyword.has_key?(pool_opts, :start_fun),
@@ -83,6 +85,7 @@ defmodule CDPEx.Pool do
 
   @doc false
   def child_spec(opts) do
+    validate_pool_opts!(opts)
     # Derive a distinct id from :id/:name so several pools can run under one
     # supervisor without colliding on the default __MODULE__ id. terminate/2 stops
     # every browser sequentially (each takes a few seconds to reap Chrome), so give
@@ -90,6 +93,18 @@ defmodule CDPEx.Pool do
     id = Keyword.get(opts, :id, Keyword.get(opts, :name, __MODULE__))
     %{id: id, start: {__MODULE__, :start_link, [opts]}, shutdown: 30_000}
   end
+
+  # Up front, so a map never reaches Keyword's FunctionClauseError (which carries its
+  # args, :proxy password included); the message names only the type.
+  defp validate_pool_opts!(opts) when is_list(opts) do
+    if Keyword.keyword?(opts), do: :ok, else: invalid_pool_opts!("a list with non-keyword entries")
+  end
+
+  defp validate_pool_opts!(opts), do: invalid_pool_opts!("type #{Proxy.type_tag(opts)}")
+
+  @spec invalid_pool_opts!(String.t()) :: no_return()
+  defp invalid_pool_opts!(got),
+    do: raise(ArgumentError, "invalid pool options (expected a keyword list, got #{got})")
 
   @doc """
   Borrows a browser, blocking up to `timeout` ms when all are busy.

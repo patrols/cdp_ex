@@ -16,6 +16,14 @@ defmodule CDPEx.Proxy do
   fragment (usually an unencoded `/`, `?` or `#` in the password) and a keyword or
   map `:server` containing `@` are rejected with `{:error, {:invalid_proxy, _}}`.
 
+  In the keyword / map form, `:username` and `:password` go together: give both, or
+  neither (absent, `nil` or `""`) for an open proxy. Only one of them returns
+  `{:error, {:invalid_proxy, :incomplete_credentials}}`, and one that isn't a string
+  `{:error, {:invalid_proxy, {:invalid_credentials, :username | :password}}}`, rather
+  than launching through the proxy without auth. Neither error echoes the values.
+  An empty password with a username (a proxy that takes an API key as the username) is
+  not supported: it counts as half a login and returns `:incomplete_credentials`.
+
   See the `:proxy` option on `CDPEx.launch/1`.
   """
 
@@ -48,7 +56,8 @@ defmodule CDPEx.Proxy do
   @doc """
   Credentials (`%{username, password}`) when the proxy needs auth, else `nil`.
 
-  Both parts must be present and non-empty; a missing or empty half is treated as no
+  Both parts must be present and non-empty. The keyword / map form rejects a missing
+  half at `parse/1`; in the URL form (`"http://user@host:8080"`) it is treated as no
   auth (the proxy is used unauthenticated).
   """
   @spec credentials(t()) :: %{username: String.t(), password: String.t()} | nil
@@ -82,19 +91,32 @@ defmodule CDPEx.Proxy do
       {:error, {:invalid_proxy, :userinfo_in_server}}
     else
       server = if String.contains?(server, "://"), do: server, else: "#{scheme(opts)}://#{server}"
-      {:ok, opts_proxy(server, opts)}
+
+      with {:ok, username, password} <- opts_credentials(opts) do
+        {:ok, %{server: server, username: username, password: password}}
+      end
     end
   end
 
   # Echo only the keys, never the values — opts may carry :password.
   defp parse_opts(opts), do: {:error, {:invalid_proxy, {:missing_server, Map.keys(opts)}}}
 
-  defp opts_proxy(server, opts) do
-    %{
-      server: server,
-      username: blank_to_nil(opts[:username]),
-      password: blank_to_nil(opts[:password])
-    }
+  # Half a login, or a non-string one, used to launch through the proxy without auth.
+  # The errors name the field, never its value.
+  defp opts_credentials(opts) do
+    with {:ok, username} <- opts_credential(opts, :username),
+         {:ok, password} <- opts_credential(opts, :password) do
+      if is_nil(username) == is_nil(password),
+        do: {:ok, username, password},
+        else: {:error, {:invalid_proxy, :incomplete_credentials}}
+    end
+  end
+
+  defp opts_credential(opts, key) do
+    case Map.get(opts, key) do
+      value when is_nil(value) or is_binary(value) -> {:ok, blank_to_nil(value)}
+      _other -> {:error, {:invalid_proxy, {:invalid_credentials, key}}}
+    end
   end
 
   @doc false

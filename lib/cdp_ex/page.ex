@@ -16,9 +16,8 @@ defmodule CDPEx.Page do
   If the page's renderer crashes (out of memory, `chrome://crash`), the calls in
   flight on it, a `navigate/3`, `wait_for_navigation/2` or `wait_for_network_idle/2`
   waiting on it included, return `{:error, :target_crashed}` at once, and so does
-  every later call or wait until the page is navigated again: `navigate/3` (without
-  `response: true`, whose `Network.enable` needs the crashed renderer) brings up a
-  new renderer, and the page works as before. Navigate first, then reconfigure:
+  every later call or wait until the page is navigated again: `navigate/3` brings up
+  a new renderer, and the page works as before. Navigate first, then reconfigure:
   `set_user_agent/3`, `set_extra_headers/3` and the cookie calls are refused until
   that navigation succeeds. Closing the page and opening a fresh one works too.
 
@@ -144,8 +143,15 @@ defmodule CDPEx.Page do
   Options:
     * `:wait_until` — `:network_almost_idle` (default), `:load`, or `:none`
     * `:response` — `true` to also return `%{status, url}` (default `false`). On a page
-      whose renderer crashed it returns `{:error, :target_crashed}` from the lazy
-      `Network.enable`, before navigating: recover with a plain `navigate/3` first.
+      whose renderer crashed, the lazy `Network.enable` is refused, so it first navigates
+      to `about:blank` to bring up a new renderer (within the same `:timeout`), then
+      navigates to `url` and captures its response; `url` loads only once. If that
+      recovery navigation fails, its error is returned, so a `{:navigate, _}` error may
+      come from it rather than from `url`. The recovery leaves an `about:blank` history
+      entry before `url` (a later back navigation lands there) and emits that document's
+      frame and lifecycle events. A recovery that runs out of `:timeout` but that Chrome
+      accepts late leaves the page refusing calls with `:target_crashed` until the next
+      navigation, so retrying recovers it.
     * `:timeout` — overall ceiling in ms (default 30_000); spans the lazy `Network.enable`,
       the event subscription, the navigation, and the readiness/capture wait
   """
@@ -238,13 +244,34 @@ defmodule CDPEx.Page do
 
     # One deadline spans enable + subscribe + navigate + the capture wait, so :timeout is a
     # true overall ceiling (mirrors wait_for_response/3 and wait_for_network_idle/2).
-    with :ok <- ensure_network(page, remaining(deadline)) do
+    with :ok <- enable_network_recovering(page, deadline) do
       run_in_helper(
         fn -> run_capture(page, url, milestone, deadline) end,
         :capture_failed,
         deadline,
         {:cdp_page_helper, :capture, page.target_id}
       )
+    end
+  end
+
+  # A crashed renderer refuses Network.enable (unsent, so no probe is needed first), and
+  # the capture can't navigate without it: an about:blank navigation brings up a new
+  # renderer, so the caller's URL still loads only once.
+  defp enable_network_recovering(page, deadline) do
+    case ensure_network(page, remaining(deadline)) do
+      {:error, :target_crashed} ->
+        with :ok <- recover_renderer(page, deadline), do: ensure_network(page, remaining(deadline))
+
+      other ->
+        other
+    end
+  end
+
+  defp recover_renderer(page, deadline) do
+    case do_call(page, "Page.navigate", %{"url" => "about:blank"}, remaining(deadline)) do
+      {:ok, %{"errorText" => error}} -> {:error, {:navigate, error}}
+      {:ok, _result} -> :ok
+      {:error, _} = error -> error
     end
   end
 

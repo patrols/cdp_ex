@@ -1927,6 +1927,26 @@ defmodule CDPEx.IntegrationTest do
     end
 
     for transport <- [:dedicated, :session] do
+      test "navigate/3 with response: true recovers a crashed page (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        # The default :network_almost_idle wait must not end on about:blank's milestone.
+        for wait <- [[wait_until: :load], []] do
+          crash(page)
+          await_crashed(page)
+
+          assert {:ok, _page, %{status: 200, url: ^fixture}} =
+                   Page.navigate(page, fixture, [response: true, timeout: 10_000] ++ wait)
+
+          assert {:ok, "Hello"} = Page.text(page, "#greeting")
+        end
+      end
+
       test "Page.reload recovers a crashed page (#{transport})", %{fixture: fixture} do
         {:ok, browser} = CDPEx.launch()
         on_exit(fn -> stop_quietly(browser) end)
@@ -1957,6 +1977,27 @@ defmodule CDPEx.IntegrationTest do
 
       assert {:ok, _} =
                Page.navigate(page, auth_url <> "?again", wait_until: :load, timeout: 10_000)
+
+      assert {:ok, "Hello"} = Page.text(page, "#greeting")
+    end
+
+    test "an authenticated page recovers with navigate/3 and response: true", %{
+      fixture: fixture
+    } do
+      auth_url = fixture <> "basic-auth"
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      {:ok, page} = CDPEx.new_page(browser)
+      assert :ok = Page.authenticate(page, "cdpex", "secret")
+      assert {:ok, _} = Page.navigate(page, auth_url, wait_until: :load)
+
+      crash(page)
+      await_crashed(page)
+
+      again = auth_url <> "?again"
+
+      assert {:ok, _page, %{status: 200, url: ^again}} =
+               Page.navigate(page, again, response: true, timeout: 10_000)
 
       assert {:ok, "Hello"} = Page.text(page, "#greeting")
     end
