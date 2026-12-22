@@ -102,6 +102,10 @@ by default, so headless Chrome starts out of the box on a constrained host (e.g.
   If the BEAM itself is PID 1 with no init (`docker run` without `--init`), nothing
   reaps the exited watchdogs, so each launch leaves a zombie. Use `--init` or tini.
 
+- **`/bin/sh` is required on Unix.** The watchdog is a `/bin/sh` script, so an
+  image with no shell (distroless, scratch) fails every launch with
+  `{:launch_failed, {:spawn, :enoent}}`, even though the Chrome binary exists.
+
 - **`/dev/shm` sizing.** Docker defaults `/dev/shm` to 64 MB, which Chrome can
   exhaust (crashing tabs). CDPEx ships `--disable-dev-shm-usage` by default (Chrome
   writes to `/tmp` instead), so it works on a small `/dev/shm` as-is. To size it up

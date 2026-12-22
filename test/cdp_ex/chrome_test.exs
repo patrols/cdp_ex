@@ -5,6 +5,34 @@ defmodule CDPEx.ChromeTest do
 
   alias CDPEx.Chrome
 
+  @root? System.cmd("id", ["-u"]) == {"0\n", 0}
+  @linux? match?({:unix, :linux}, :os.type())
+
+  # argv is the watchdog command for /bin/true; the second run swaps in `sleep 30`.
+  @subreaper_harness ~S"""
+  import ctypes, os, signal, subprocess, sys
+  signal.alarm(20)
+  assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+
+  def watchdog_exit():
+      _, status = os.wait()
+      return os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+
+  p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)
+  p.wait()
+  p.stdin.close()
+  print("exited-alone watchdog=%d" % watchdog_exit())
+
+  p = subprocess.Popen(sys.argv[1:-1] + ["/bin/sleep", "30"], stdin=subprocess.PIPE)
+  p.stdin.close()
+  try:
+      rc = p.wait(timeout=5)
+  except subprocess.TimeoutExpired:
+      p.kill()
+      rc = "alive"
+  print("killed target=%s watchdog=%d" % (rc, watchdog_exit()))
+  """
+
   describe "resolve_binary/1" do
     setup do
       # Snapshot and clear the env vars so each test controls them explicitly.
@@ -109,6 +137,15 @@ defmodule CDPEx.ChromeTest do
       Port.close(port)
       assert eventually(fn -> not os_alive?(os_pid) end)
     end
+
+    # python3 makes itself a child subreaper, so the orphaned watchdog's exit status
+    # is visible: 0 when it skips the kill, 1 when `kill -9 $$` hits the reaped pid.
+    @tag skip: (not @linux? or is_nil(System.find_executable("python3"))) && "Linux + python3"
+    test "on Linux the watchdog kills only while Chrome is still its parent" do
+      {sh, argv} = Chrome.spawn_command("/bin/true", [])
+      {out, 0} = System.cmd("python3", ["-c", @subreaper_harness, sh | argv])
+      assert out == "exited-alone watchdog=0\nkilled target=-9 watchdog=0\n"
+    end
   end
 
   describe "exit_reason/2" do
@@ -133,6 +170,11 @@ defmodule CDPEx.ChromeTest do
 
       assert {:error, {:chrome_exited, 127, excerpt}} = Chrome.launch(chrome_binary: stub)
       assert excerpt =~ "no-such-cmd"
+    end
+
+    test "the shell's own permission error is :eacces" do
+      assert Chrome.exit_reason(126, "cdp_ex-watchdog: 1: exec: /x: Permission denied\n") ==
+               {:launch_failed, {:spawn, :eacces}}
     end
 
     test "a wrapper script exiting 126 by itself keeps its exit and stderr", %{tmp_dir: tmp} do
@@ -211,7 +253,7 @@ defmodule CDPEx.ChromeTest do
       dirs = for n <- [1, 42], do: owned_dir!(tmp, "cdp_ex-#{dead}-#{n}", Chrome.owner_id())
       File.write!(Path.join(hd(dirs), "SingletonLock"), "")
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       refute Enum.any?(dirs, &File.exists?/1)
     end
 
@@ -222,7 +264,7 @@ defmodule CDPEx.ChromeTest do
       foreign = owned_dir!(tmp, "cdp_ex-#{dead}-1", "other-host\npid:[1]\n")
       unmarked = mkdir!(tmp, "cdp_ex-#{dead}-2")
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       assert File.dir?(foreign)
       assert File.dir?(unmarked)
     end
@@ -231,9 +273,9 @@ defmodule CDPEx.ChromeTest do
       dead = dead_os_pid()
       dir = owned_dir!(tmp, "cdp_ex-#{dead}-1", "host-b\npid:[7]\n")
 
-      assert Chrome.sweep_stale_profile_dirs(tmp, owner: "host-a\npid:[7]\n") == :ok
+      assert sweep(tmp, owner: "host-a\npid:[7]\n") == :ok
       assert File.dir?(dir)
-      assert Chrome.sweep_stale_profile_dirs(tmp, owner: "host-b\npid:[7]\n") == :ok
+      assert sweep(tmp, owner: "host-b\npid:[7]\n") == :ok
       refute File.exists?(dir)
     end
 
@@ -252,11 +294,11 @@ defmodule CDPEx.ChromeTest do
       File.write!(Path.join(tmp, "cdp_ex-103-1"), "")
       File.ln_s!(owned_dir!(tmp, "target", owner), Path.join(tmp, "cdp_ex-104-1"))
 
-      assert Chrome.sweep_stale_profile_dirs(tmp, owner: owner, pid_gone?: probe) == :ok
+      assert sweep(tmp, owner: owner, pid_gone?: probe) == :ok
       refute_received {:probed, _}
 
       owned = owned_dir!(tmp, "cdp_ex-105-1", owner)
-      assert Chrome.sweep_stale_profile_dirs(tmp, owner: owner, pid_gone?: probe) == :ok
+      assert sweep(tmp, owner: owner, pid_gone?: probe) == :ok
       assert_received {:probed, "105"}
       refute_received {:probed, _}
       refute File.exists?(owned)
@@ -265,14 +307,49 @@ defmodule CDPEx.ChromeTest do
     test "sweeps nothing when the owner is unknown", %{tmp_dir: tmp} do
       dir = owned_dir!(tmp, "cdp_ex-#{dead_os_pid()}-1", Chrome.owner_id())
 
-      assert Chrome.sweep_stale_profile_dirs(tmp, owner: nil) == :ok
+      assert sweep(tmp, owner: nil) == :ok
       assert File.dir?(dir)
+    end
+
+    test "sweeps nothing without a uid to check ownership against", %{tmp_dir: tmp} do
+      dir = owned_dir!(tmp, "cdp_ex-#{dead_os_pid()}-1", Chrome.owner_id())
+
+      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert File.dir?(dir)
+    end
+
+    test "keeps a dead pid's dir owned by another user", %{tmp_dir: tmp} do
+      dir = owned_dir!(tmp, "cdp_ex-#{dead_os_pid()}-1", Chrome.owner_id())
+
+      assert sweep(tmp, uid: own_uid() + 1) == :ok
+      assert File.dir?(dir)
+    end
+
+    # pid 1 always exists, and a non-root `kill -0 1` fails with EPERM, not ESRCH.
+    @tag skip: @root? && "root may signal pid 1"
+    test "keeps the dir of a pid that exists under another user", %{tmp_dir: tmp} do
+      dir = owned_dir!(tmp, "cdp_ex-1-1", Chrome.owner_id())
+
+      assert sweep(tmp) == :ok
+      assert File.dir?(dir)
+    end
+
+    test "skips a FIFO or symlinked marker without reading it", %{tmp_dir: tmp} do
+      fifo_dir = mkdir!(tmp, "cdp_ex-101-1")
+      {_, 0} = System.cmd("mkfifo", [Path.join(fifo_dir, ".cdp_ex_owner")])
+      link_dir = mkdir!(tmp, "cdp_ex-102-1")
+      File.ln_s!("/dev/zero", Path.join(link_dir, ".cdp_ex_owner"))
+      gone = fn _pid -> true end
+
+      task = Task.async(fn -> sweep(tmp, pid_gone?: gone) end)
+      assert Task.yield(task, 2_000) == {:ok, :ok}
+      assert File.dir?(fifo_dir) and File.dir?(link_dir)
     end
 
     test "keeps the profile dirs of this VM", %{tmp_dir: tmp} do
       dir = owned_dir!(tmp, "cdp_ex-#{System.pid()}-1", Chrome.owner_id())
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       assert File.dir?(dir)
     end
 
@@ -282,7 +359,7 @@ defmodule CDPEx.ChromeTest do
       on_exit(fn -> System.cmd("kill", ["-9", to_string(live)]) end)
       dir = owned_dir!(tmp, "cdp_ex-#{live}-1", Chrome.owner_id())
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       assert File.dir?(dir)
     end
 
@@ -303,7 +380,7 @@ defmodule CDPEx.ChromeTest do
 
       dirs = Enum.map(names, &owned_dir!(tmp, &1, Chrome.owner_id()))
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       assert Enum.all?(dirs, &File.dir?/1)
     end
 
@@ -316,14 +393,14 @@ defmodule CDPEx.ChromeTest do
       link = Path.join(tmp, "cdp_ex-#{dead}-2")
       File.ln_s!(target, link)
 
-      assert Chrome.sweep_stale_profile_dirs(tmp) == :ok
+      assert sweep(tmp) == :ok
       assert File.regular?(file)
       assert {:ok, %File.Stat{type: :symlink}} = File.lstat(link)
       assert File.exists?(Path.join(target, "keep"))
     end
 
     test "returns :ok when the temp dir can't be listed", %{tmp_dir: tmp} do
-      assert Chrome.sweep_stale_profile_dirs(Path.join(tmp, "missing")) == :ok
+      assert sweep(Path.join(tmp, "missing")) == :ok
     end
   end
 
@@ -468,6 +545,14 @@ defmodule CDPEx.ChromeTest do
     dir = Path.join(tmp, name)
     File.mkdir!(dir)
     dir
+  end
+
+  defp sweep(tmp, opts \\ []),
+    do: Chrome.sweep_stale_profile_dirs(tmp, Keyword.put_new(opts, :uid, own_uid()))
+
+  defp own_uid do
+    {uid, 0} = System.cmd("id", ["-u"])
+    uid |> String.trim() |> String.to_integer()
   end
 
   # Runs `binary` under the watchdog with no args and returns exit_reason/2 of its exit.

@@ -391,8 +391,11 @@ defmodule CDPEx.Chrome do
 
       {nil, tmp} ->
         owner = owner_id()
-        :ok = sweep_stale_profile_dirs(tmp, owner: owner)
-        create_temp_profile_dir(tmp, &temp_profile_name/0, owner)
+
+        with {:ok, dir, true} <- create_temp_profile_dir(tmp, &temp_profile_name/0, owner) do
+          :ok = sweep_stale_profile_dirs(tmp, owner: owner, uid: dir_uid(dir))
+          {:ok, dir, true}
+        end
 
       {dir, _tmp} ->
         with :ok <- make_profile_dir(dir), do: {:ok, dir, false}
@@ -434,6 +437,14 @@ defmodule CDPEx.Chrome do
     end
   end
 
+  # Elixir has no getuid/0: the uid of the dir this VM just created stands in for ours.
+  defp dir_uid(dir) do
+    case File.lstat(dir) do
+      {:ok, %File.Stat{uid: uid}} -> uid
+      {:error, _} -> nil
+    end
+  end
+
   defp temp_profile_name, do: "cdp_ex-#{System.pid()}-#{System.unique_integer([:positive])}"
 
   @doc false
@@ -466,8 +477,10 @@ defmodule CDPEx.Chrome do
   # (see owner_id/0) says it was made on this host in this pid namespace, where that
   # `kill -0` means something. A live pid, this VM's own, a missing or foreign marker,
   # or any doubt (`kill` missing, `EPERM`, Windows) keeps the dir. If the OS has reused
-  # a dead VM's pid, its dir is kept too: safe, but incomplete. The `:owner` and
-  # `:pid_gone?` options are injectable for tests.
+  # a dead VM's pid, its dir is kept too: safe, but incomplete. The dir and a small
+  # regular-file marker must belong to `:uid` (this VM's user), so another user's
+  # entries in a shared /tmp are never read or removed, and a FIFO or device marker
+  # can't block the read. Without `:uid` nothing is swept. `:pid_gone?` is for tests.
   #
   # The free checks (name, lstat, marker) run first, so `kill -0` forks only for a
   # dir the sweep would remove; dirs it keeps cost no process spawn on each launch.
@@ -479,13 +492,14 @@ defmodule CDPEx.Chrome do
     _ =
       with false <- match?({:win32, _}, :os.type()),
            owner when is_binary(owner) <- Keyword.get_lazy(opts, :owner, &owner_id/0),
+           uid when is_integer(uid) <- Keyword.get(opts, :uid),
            {:ok, names} <- File.ls(tmp) do
         pid_gone? = Keyword.get(opts, :pid_gone?, &os_pid_gone?/1)
         own = System.pid()
 
         names
         |> Enum.flat_map(&stale_candidate(&1, own))
-        |> Enum.filter(fn {_pid, name} -> owned_dir?(Path.join(tmp, name), owner) end)
+        |> Enum.filter(fn {_pid, name} -> owned_dir?(Path.join(tmp, name), owner, uid) end)
         |> Enum.group_by(fn {pid, _name} -> pid end, fn {_pid, name} -> name end)
         |> Enum.each(fn {pid, pid_names} -> remove_if_gone(tmp, pid, pid_names, pid_gone?) end)
       end
@@ -503,16 +517,20 @@ defmodule CDPEx.Chrome do
     end
   end
 
-  defp owned_dir?(dir, owner) do
-    with {:ok, %File.Stat{type: :directory}} <- File.lstat(dir),
-         {:ok, ^owner} <- File.read(Path.join(dir, @owner_marker)) do
+  defp owned_dir?(dir, owner, uid) do
+    marker = Path.join(dir, @owner_marker)
+
+    with {:ok, %File.Stat{type: :directory, uid: ^uid}} <- File.lstat(dir),
+         {:ok, %File.Stat{type: :regular, uid: ^uid, size: size}} when size <= 1024 <-
+           File.lstat(marker),
+         {:ok, ^owner} <- File.read(marker) do
       true
     else
       _ -> false
     end
   end
 
-  # File.rm_rf/1 removes a symlink swapped in since owned_dir?/2, not its target.
+  # File.rm_rf/1 removes a symlink swapped in since owned_dir?/3, not its target.
   defp remove_if_gone(tmp, pid, names, pid_gone?) do
     if pid_gone?.(pid), do: Enum.each(names, &File.rm_rf(Path.join(tmp, &1))), else: :ok
   end
