@@ -550,7 +550,6 @@ defmodule CDPEx.Page do
 
     case do_call(page, "Target.getTargetInfo", %{}, timeout) do
       {:error, {:session_closed, _sid}} = error -> error
-      {:error, :target_crashed} = error -> error
       _answered -> :ok
     end
   end
