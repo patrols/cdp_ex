@@ -153,19 +153,29 @@ defmodule CDPEx.Protocol do
   # through an emoji) as a `\ud83d`-style escape, which Jason rejects. Dropping the
   # frame would leave its caller waiting out its whole timeout, so on a decode error
   # each lone surrogate escape becomes U+FFFD and the frame is decoded once more.
-  # The regex consumes every escape left to right (`\\` included), so a `u` after an
-  # escaped backslash is never taken for an escape; only a lone surrogate captures.
+  # The regex also consumes each escaped backslash, so the `u` in `\\ud83d` is text;
+  # no other escape has a backslash second, and only a lone surrogate captures. It
+  # runs in the connection process, so it matches nothing else and is skipped when
+  # the frame holds no surrogate-like escape at all.
   defp decode_json(text) do
     case Jason.decode(text) do
       {:ok, _} = ok ->
         ok
 
       {:error, _} = error ->
-        surrogate_escape =
-          ~r/\\(?:u(?:d[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|(d[89a-f][0-9a-f]{2}))|.)/is
-
-        replaced = Regex.replace(surrogate_escape, text, &replace_lone_surrogate/2)
+        replaced = replace_lone_surrogates(text)
         if replaced == text, do: error, else: Jason.decode(replaced)
+    end
+  end
+
+  defp replace_lone_surrogates(text) do
+    if :binary.match(text, ["\\ud", "\\uD"]) == :nomatch do
+      text
+    else
+      surrogate_escape =
+        ~r/\\\\|\\u(?:d[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|(d[89a-f][0-9a-f]{2}))/i
+
+      Regex.replace(surrogate_escape, text, &replace_lone_surrogate/2)
     end
   end
 

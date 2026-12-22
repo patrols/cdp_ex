@@ -113,6 +113,23 @@ defmodule CDPEx.ProtocolTest do
       assert reply_value(~S("\\\ud83d")) == "\\\uFFFD"
     end
 
+    test "other escapes around it are kept as they are" do
+      assert reply_value(~S("\"\ud83d")) == "\"\uFFFD"
+      assert reply_value(~S("\\\\ud83d\ud83d")) == ~S(\\ud83d) <> "\uFFFD"
+      assert reply_value(~S("\u005cud83d\ud83d")) == ~S(\ud83d) <> "\uFFFD"
+      assert reply_value(~S("\ud83d\\\ude00")) == "\uFFFD\\\uFFFD"
+    end
+
+    test "a large escape-dense frame is repaired whole, without a scan per escape" do
+      body = String.duplicate(~S(a\"b\n<div class=\"card\">\/x<\/div>), 200_000)
+      expected = String.duplicate(~s(a"b\n<div class="card">/x</div>), 200_000) <> "\uFFFD"
+
+      {elapsed_us, value} = :timer.tc(fn -> reply_value(~s(") <> body <> ~S(\ud83d")) end)
+
+      assert value == expected
+      assert elapsed_us < 2_000_000
+    end
+
     test "an event carrying one is delivered" do
       frame = ~S({"method":"Runtime.consoleAPICalled","sessionId":"S","params":{"t":"x\ud83d"}})
 
