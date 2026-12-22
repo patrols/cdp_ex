@@ -7,6 +7,7 @@ defmodule CDPEx.BrowserTest do
   alias CDPEx.Connection
   alias CDPEx.FakeCDP
   alias CDPEx.Page
+  alias CDPEx.Secret
 
   describe "new_page/2 transport validation" do
     test "an unsupported :transport returns a structured error instead of crashing" do
@@ -23,7 +24,7 @@ defmodule CDPEx.BrowserTest do
     test "a :session page is rejected when the browser has authenticated-proxy creds" do
       # An authenticated proxy auto-arms per-page Fetch, which only works on :dedicated
       # pages — the rejection fires before any I/O, so drive the callback directly.
-      state = %Browser{proxy_auth: %{username: "u", password: "p"}}
+      state = %Browser{proxy_auth: Secret.hide({"u", "p"})}
 
       assert {:reply, {:error, {:unsupported_transport, :session}}, ^state} =
                Browser.handle_call({:new_page, [transport: :session]}, {self(), make_ref()}, state)
@@ -239,7 +240,7 @@ defmodule CDPEx.BrowserTest do
 
       assert {:reply, {:error, {:conflict, :intercepting}}, ^state} =
                Browser.handle_call(
-                 {:authenticate, page, [username: "u", password: "p"]},
+                 {:authenticate, page, [credentials: Secret.hide({"u", "p"})]},
                  {self(), make_ref()},
                  state
                )
@@ -358,7 +359,7 @@ defmodule CDPEx.BrowserTest do
         browser_conn: browser_conn,
         host: "127.0.0.1",
         port: server.port,
-        proxy_auth: %{username: "u", password: "p"}
+        proxy_auth: Secret.hide({"u", "p"})
       }
 
       log =

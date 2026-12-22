@@ -41,6 +41,7 @@ defmodule CDPEx.Page do
   alias CDPEx.Connection
   alias CDPEx.ProcessLabel
   alias CDPEx.Protocol
+  alias CDPEx.Secret
   alias CDPEx.Telemetry
 
   require Logger
@@ -767,7 +768,8 @@ defmodule CDPEx.Page do
       when is_binary(username) and is_binary(password) do
     case validate_source(Keyword.get(opts, :source, :any)) do
       :ok ->
-        Browser.authenticate(page.browser, page, [username: username, password: password] ++ opts)
+        credentials = Secret.hide({username, password})
+        Browser.authenticate(page.browser, page, [credentials: credentials] ++ opts)
 
       {:error, _} = error ->
         error

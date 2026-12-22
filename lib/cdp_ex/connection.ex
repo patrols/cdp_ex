@@ -388,6 +388,24 @@ defmodule CDPEx.Connection do
     end
   end
 
+  # A Fetch.continueWithAuth call carries the login in its params, and a crash report
+  # prints the message being handled. GenServer declares format_status/1 only from
+  # Elixir 1.17 on (OTP 25+ calls it either way).
+  if {:format_status, 1} in GenServer.behaviour_info(:callbacks), do: @impl(true)
+  @doc false
+  def format_status(
+        %{message: {:"$gen_call", from, {:cdp_call, "Fetch.continueWithAuth", _, timeout, sid}}} =
+          status
+      ) do
+    %{
+      status
+      | message:
+          {:"$gen_call", from, {:cdp_call, "Fetch.continueWithAuth", :redacted, timeout, sid}}
+    }
+  end
+
+  def format_status(status), do: status
+
   @impl true
   def handle_call({:cdp_call, method, params, timeout, session_id}, from, state) do
     id = state.next_id

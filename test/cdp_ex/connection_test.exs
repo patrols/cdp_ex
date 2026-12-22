@@ -928,6 +928,27 @@ defmodule CDPEx.ConnectionTest do
 
   # Poll until `fun` returns true, or fail — for asserting an async state change
   # (here: the connection processing a subscriber's :DOWN) without a fixed sleep.
+  describe "format_status/1" do
+    test "masks a Fetch.continueWithAuth call's params, leaves any other call alone" do
+      from = {self(), make_ref()}
+      creds = %{"response" => "ProvideCredentials", "username" => "u-x1", "password" => "pw-x1"}
+      params = %{"requestId" => "R1", "authChallengeResponse" => creds}
+
+      auth = %{
+        state: %Connection{},
+        message: {:"$gen_call", from, {:cdp_call, "Fetch.continueWithAuth", params, 1, nil}}
+      }
+
+      formatted = inspect(Connection.format_status(auth))
+      refute formatted =~ "pw-x1"
+      refute formatted =~ "u-x1"
+      assert formatted =~ "Fetch.continueWithAuth"
+
+      other = %{auth | message: {:"$gen_call", from, {:cdp_call, "Page.navigate", %{}, 1, nil}}}
+      assert Connection.format_status(other) == other
+    end
+  end
+
   # `await_event/4` registers its matcher inside a GenServer.call, so spawning the
   # task does not mean the waiter exists yet. An event the connection processes
   # before that registration lands is delivered to nobody and the awaiter blocks

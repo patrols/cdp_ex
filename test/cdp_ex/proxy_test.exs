@@ -98,6 +98,14 @@ defmodule CDPEx.ProxyTest do
       refute redacted =~ "user"
     end
 
+    test "a scheme-less or doubly-@ malformed url still has its userinfo stripped" do
+      for url <- ["user:supersecret@host:8080", "socks5://user:super@secret@host"] do
+        assert {:error, {:invalid_proxy, {:malformed_url, redacted}}} = Proxy.parse(url)
+        refute redacted =~ "secret"
+        refute redacted =~ "user"
+      end
+    end
+
     test "the missing-server error echoes only the option keys, not their values" do
       assert {:error, {:invalid_proxy, {:missing_server, keys}}} =
                Proxy.parse(username: "u", password: "supersecret")

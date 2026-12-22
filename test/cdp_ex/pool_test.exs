@@ -286,6 +286,35 @@ defmodule CDPEx.PoolTest do
     assert opts[:owner] == pool
   end
 
+  test "a :proxy in launch_opts stays out of the pool's state and crash report" do
+    test = self()
+    proxy = "http://pool-user:pool-s3cret@127.0.0.1:9"
+
+    capturing_start = fn opts ->
+      send(test, {:launch_opts, opts})
+      FakeBrowser.start_link(opts)
+    end
+
+    pool = start_pool(size: 1, start_fun: capturing_start, launch_opts: [proxy: proxy])
+    {:ok, _b} = Pool.checkout(pool, 1_000)
+    assert_receive {:launch_opts, opts}
+    assert opts[:proxy] == proxy
+
+    for term <- [:sys.get_status(pool), :sys.get_state(pool)] do
+      refute inspect(term, limit: :infinity, printable_limit: :infinity) =~ "pool-s3cret"
+    end
+
+    log =
+      capture_log(fn ->
+        ref = Process.monitor(pool)
+        catch_exit(GenServer.call(pool, :not_a_request))
+        assert_receive {:DOWN, ^ref, :process, ^pool, _}, 2_000
+      end)
+
+    assert log =~ "CDPEx.Pool"
+    refute log =~ "pool-s3cret"
+  end
+
   test "a launch failure doesn't fail a waiter still covered by another in-flight launch (#22)" do
     test = self()
 

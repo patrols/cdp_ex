@@ -34,6 +34,7 @@ defmodule CDPEx.Browser do
   alias CDPEx.ProcessLabel
   alias CDPEx.Protocol
   alias CDPEx.Proxy
+  alias CDPEx.Secret
   alias CDPEx.Telemetry
 
   require Logger
@@ -50,6 +51,7 @@ defmodule CDPEx.Browser do
     :port,
     :opts,
     :parent,
+    # nil | CDPEx.Secret.t({username, password})
     :proxy_auth,
     # connect-mode (attached to a Chrome we didn't launch): drives the :session
     # default + the :dedicated rejection in new_page. Distinct from `chrome: nil`,
@@ -313,13 +315,18 @@ defmodule CDPEx.Browser do
         {:ok, parsed} ->
           arg = Proxy.to_arg(parsed)
           launch_opts = Keyword.update(launch_opts, :extra_args, [arg], &(&1 ++ [arg]))
-          {:ok, Proxy.credentials(parsed), launch_opts}
+          {:ok, hide_credentials(Proxy.credentials(parsed)), launch_opts}
 
         {:error, _reason} = error ->
           error
       end
     end
   end
+
+  defp hide_credentials(nil), do: nil
+
+  defp hide_credentials(%{username: username, password: password}),
+    do: Secret.hide({username, password})
 
   # Connect the browser WebSocket (the launched Chrome's debug URL, or a remote
   # endpoint for connect-mode where `chrome` is nil). If the connect fails, init/1
@@ -488,7 +495,7 @@ defmodule CDPEx.Browser do
         # auths[tid] and the page becomes re-authenticatable (#40).
         fetch_opts =
           [conn: conn, session_id: sid, browser: self()] ++
-            Keyword.take(opts, [:username, :password, :source])
+            Keyword.take(opts, [:credentials, :source])
 
         case Fetch.start_link(fetch_opts) do
           {:ok, pid} ->
@@ -772,8 +779,7 @@ defmodule CDPEx.Browser do
       conn: conn,
       session_id: nil,
       browser: self(),
-      username: creds.username,
-      password: creds.password,
+      credentials: creds,
       source: :proxy
     ]
 

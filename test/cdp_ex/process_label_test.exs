@@ -7,6 +7,7 @@ defmodule CDPEx.ProcessLabelTest do
   alias CDPEx.Page
   alias CDPEx.Pool
   alias CDPEx.ProcessLabel
+  alias CDPEx.Secret
 
   # Reading a label back needs `:proc_lib.get_label/1` (OTP 27); setting one needs
   # `Process.set_label/1` (Elixir 1.17). cdp_ex supports 1.15/OTP 26, where
@@ -224,7 +225,12 @@ defmodule CDPEx.ProcessLabelTest do
       on_exit(fn -> close_quietly(conn) end)
 
       {:ok, pid} =
-        Fetch.start_link(conn: conn, browser: self(), username: "u", password: "p", source: :proxy)
+        Fetch.start_link(
+          conn: conn,
+          browser: self(),
+          credentials: Secret.hide({"u", "p"}),
+          source: :proxy
+        )
 
       assert label_of(pid) == {:cdp_fetch_auth, :proxy}
     end
