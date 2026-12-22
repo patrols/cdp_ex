@@ -6,7 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
 ### Changed
+- `t:CDPEx.error_reason/0` gains two members, both classified `:transient`: `:target_crashed` (a page whose renderer crashed; #156) and `{:launch_crashed, reason}` (a `CDPEx.Pool` launch task that crashed or returned something unexpected; #159). An exhaustive `case` over error reasons needs clauses for them.
 - The process that watches a navigation wait is labelled `{:cdp_page_helper, :target_watch, target_id}` (was `:detach_watch`) and now runs for `:dedicated` pages too, to catch a renderer crash (#156).
 - `:proxy` rejects two inputs that used to put credentials on Chrome's command line or drop them: a URL with a path, query or fragment (usually an unencoded `/`, `?` or `#` in the password, which made it misparse and launch without auth) returns `{:invalid_proxy, {:malformed_url, _}}`, and a keyword or map `:server` containing `@` returns `{:invalid_proxy, :userinfo_in_server}`. A trailing `/` is still accepted (#157).
 - A keyword or map `:proxy` with only one of `:username` and `:password` returns `{:invalid_proxy, :incomplete_credentials}`, and one whose `:username` or `:password` isn't a string `{:invalid_proxy, {:invalid_credentials, :username | :password}}`, instead of launching through the proxy without auth. Neither echoes the values. Both absent, `nil` or `""` is still an open proxy (#158).
@@ -299,7 +302,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `CDPEx.Page`: `navigate/3`, `wait_for_selector/3`, `evaluate/3`, `click/3`,
   `html/2`, `screenshot/2`.
 
-[Unreleased]: https://github.com/patrols/cdp_ex/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/patrols/cdp_ex/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/patrols/cdp_ex/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/patrols/cdp_ex/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/patrols/cdp_ex/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/patrols/cdp_ex/compare/v0.11.0...v0.12.0
