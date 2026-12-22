@@ -485,6 +485,25 @@ defmodule CDPEx.IntegrationTest do
       assert html =~ "CDPEx Fixture" or html =~ "greeting"
     end
 
+    test "a reply holding a lone UTF-16 surrogate arrives instead of timing out", %{
+      page: page,
+      fixture: fixture
+    } do
+      {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+      assert {:ok, "Concert \uFFFD"} =
+               Page.evaluate(
+                 page,
+                 "document.getElementById('greeting').textContent = 'Concert \\u{1F3B8} live'.slice(0, 9)",
+                 timeout: 5_000
+               )
+
+      {elapsed_us, result} = :timer.tc(fn -> Page.html(page, timeout: 5_000) end)
+      assert {:ok, html} = result
+      assert html =~ "Concert \uFFFD<"
+      assert elapsed_us < 2_000_000
+    end
+
     test "navigate/3 with wait_until: :load resolves (race-free) on a fast page", %{
       page: page,
       fixture: fixture
@@ -752,6 +771,22 @@ defmodule CDPEx.IntegrationTest do
 
       assert :ok = Page.scroll(page, {0, 1234})
       assert {:ok, 1234} = Page.evaluate(page, "window.scrollY")
+    end
+
+    test "trusted click/3 and click_text/3 hit a target scrolled into view under CSS smooth scrolling",
+         %{page: page, fixture: fixture} do
+      {:ok, _} = Page.navigate(page, fixture <> "interact?smooth", wait_until: :load)
+
+      assert :ok = Page.click(page, "#far-btn")
+      assert :ok = Page.scroll(page, :top)
+      assert :ok = Page.click_text(page, "Far below")
+      assert :ok = Page.click(page, "#deep-btn")
+
+      assert [
+               %{"id" => "far-btn", "trusted" => true},
+               %{"id" => "far-btn", "trusted" => true},
+               %{"id" => "deep-btn", "trusted" => true}
+             ] = clicks(page)
     end
 
     test "type/4 enters text into a field and fires input events", %{page: page, fixture: fixture} do
@@ -1694,6 +1729,177 @@ defmodule CDPEx.IntegrationTest do
                  {:ok, _} = Page.navigate(page, fixture)
                  Page.text(page, "#greeting")
                end)
+    end
+  end
+
+  describe "a crashed renderer" do
+    for transport <- [:dedicated, :session] do
+      test "fails the page's calls with :target_crashed until it is navigated (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        hung =
+          Task.async(fn ->
+            Page.evaluate(page, "new Promise(() => {})", await_promise: true, timeout: 20_000)
+          end)
+
+        Process.sleep(200)
+        crash(page)
+        assert {:error, :target_crashed} = Task.await(hung, 5_000)
+
+        {elapsed_us, result} = :timer.tc(fn -> Page.evaluate(page, "1", timeout: 10_000) end)
+        assert result == {:error, :target_crashed}
+        assert elapsed_us < 1_000_000
+
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+        assert {:ok, 2} = Page.evaluate(page, "1 + 1")
+      end
+
+      test "waits started after or during a crash return :target_crashed (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        during =
+          for wait <- [
+                &Page.wait_for_network_idle(&1, idle_time: 8_000, timeout: 10_000),
+                &Page.wait_for_selector(&1, "#never", timeout: 10_000),
+                &Page.wait_for_function(&1, "window.never", timeout: 10_000)
+              ] do
+            Task.async(fn -> :timer.tc(fn -> wait.(page) end) end)
+          end
+
+        Process.sleep(500)
+        crash(page)
+
+        for task <- during do
+          assert {elapsed_us, {:error, :target_crashed}} = Task.await(task, 12_000)
+          assert elapsed_us < 5_000_000
+        end
+
+        for wait <- [
+              &Page.wait_for_navigation(&1, wait_until: :load, timeout: 3_000),
+              &Page.wait_for_network_idle(&1, idle_time: 2_500, timeout: 3_000),
+              &Page.wait_for_selector(&1, "#never", timeout: 3_000),
+              &Page.wait_for_function(&1, "window.never", timeout: 3_000)
+            ] do
+          {elapsed_us, result} = :timer.tc(fn -> wait.(page) end)
+          assert result == {:error, :target_crashed}
+          assert elapsed_us < 1_000_000
+        end
+
+        assert {:ok, %{"targetInfo" => _}} =
+                 Connection.call(page.conn, "Target.getTargetInfo", %{}, 5_000,
+                   session_id: page.session_id
+                 )
+      end
+
+      test "navigate/3 cut by a crash returns :target_crashed, not {:ok, page} at the timeout (#{transport})",
+           %{fixture: fixture} do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        for opts <- [[], [response: true]] do
+          nav =
+            Task.async(fn ->
+              :timer.tc(fn ->
+                Page.navigate(
+                  page,
+                  fixture <> "slow-load",
+                  [wait_until: :load, timeout: 12_000] ++ opts
+                )
+              end)
+            end)
+
+          Process.sleep(1_000)
+          crash(page)
+
+          {elapsed_us, result} = Task.await(nav, 15_000)
+          assert result == {:error, :target_crashed}
+          assert elapsed_us < 5_000_000
+          assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+        end
+      end
+    end
+
+    for transport <- [:dedicated, :session] do
+      test "Page.reload recovers a crashed page (#{transport})", %{fixture: fixture} do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        crash(page)
+        await_crashed(page)
+
+        assert {:ok, _} =
+                 Connection.call(page.conn, "Page.reload", %{}, 5_000, session_id: page.session_id)
+
+        assert :ok = Page.wait_for_selector(page, "#greeting", timeout: 5_000)
+        assert {:ok, 2} = Page.evaluate(page, "1 + 1")
+      end
+    end
+
+    test "an authenticated page recovers with navigate/3", %{fixture: fixture} do
+      auth_url = fixture <> "basic-auth"
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      {:ok, page} = CDPEx.new_page(browser)
+      assert :ok = Page.authenticate(page, "cdpex", "secret")
+      assert {:ok, _} = Page.navigate(page, auth_url, wait_until: :load)
+
+      crash(page)
+      await_crashed(page)
+
+      assert {:ok, _} =
+               Page.navigate(page, auth_url <> "?again", wait_until: :load, timeout: 10_000)
+
+      assert {:ok, "Hello"} = Page.text(page, "#greeting")
+    end
+
+    test "an intercepting page recovers with navigate/3", %{fixture: fixture} do
+      {:ok, browser} = CDPEx.launch()
+      on_exit(fn -> stop_quietly(browser) end)
+      {:ok, page} = CDPEx.new_page(browser)
+      assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+      assert :ok = Page.enable_request_interception(page)
+      conn = page.conn
+
+      crash(page)
+      await_crashed(page)
+
+      again = fixture <> "?again"
+      nav = Task.async(fn -> Page.navigate(page, again, wait_until: :load, timeout: 10_000) end)
+
+      assert_receive {:cdp_event, ^conn, "Fetch.requestPaused",
+                      %{"requestId" => req_id, "request" => %{"url" => ^again}}, _},
+                     5_000
+
+      assert :ok = Page.continue_request(page, req_id)
+      assert {:ok, _} = Task.await(nav, 12_000)
+      assert {:ok, "Hello"} = Page.text(page, "#greeting")
+      assert :ok = Page.disable_request_interception(page)
+    end
+
+    defp await_crashed(page) do
+      assert eventually(fn -> Connection.crashed?(page.conn, page.session_id, 1_000) end, 100),
+             "the renderer never reported its crash"
+    end
+
+    # Fire and forget: the call's own outcome is part of the crash under test.
+    defp crash(page) do
+      spawn(fn ->
+        Connection.call(page.conn, "Page.crash", %{}, 5_000, session_id: page.session_id)
+      end)
     end
   end
 

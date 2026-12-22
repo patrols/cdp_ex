@@ -7,11 +7,20 @@ defmodule CDPEx.Page do
   connection, so the OTP properties (supervision, crash isolation) live in the
   connection/browser layer while page calls stay ergonomic.
 
-  Obtain one with `CDPEx.new_page/2`. If the underlying page dies (navigation to
-  a new target, a crash), operations return `{:error, :noproc}` and you should
+  Obtain one with `CDPEx.new_page/2`. If the underlying page goes away (closed, or
+  its connection dropped), operations return `{:error, :noproc}` and you should
   open a fresh page. On a `:session` page, whose connection is the shared browser
   socket and outlives it, a closed or detached target returns
   `{:error, {:session_closed, session_id}}` instead.
+
+  If the page's renderer crashes (out of memory, `chrome://crash`), the calls in
+  flight on it, a `navigate/3`, `wait_for_navigation/2` or `wait_for_network_idle/2`
+  waiting on it included, return `{:error, :target_crashed}` at once, and so does
+  every later call or wait until the page is navigated again: `navigate/3` (without
+  `response: true`, whose `Network.enable` needs the crashed renderer) brings up a
+  new renderer, and the page works as before. Navigate first, then reconfigure:
+  `set_user_agent/3`, `set_extra_headers/3` and the cookie calls are refused until
+  that navigation succeeds. Closing the page and opening a fresh one works too.
 
   ## Operations
 
@@ -74,6 +83,7 @@ defmodule CDPEx.Page do
 
   @lifecycle_method "Page.lifecycleEvent"
   @target_detached "Target.detachedFromTarget"
+  @target_crashed "Inspector.targetCrashed"
   @request_will_be_sent "Network.requestWillBeSent"
   @response_received "Network.responseReceived"
   @loading_finished "Network.loadingFinished"
@@ -132,7 +142,9 @@ defmodule CDPEx.Page do
 
   Options:
     * `:wait_until` — `:network_almost_idle` (default), `:load`, or `:none`
-    * `:response` — `true` to also return `%{status, url}` (default `false`)
+    * `:response` — `true` to also return `%{status, url}` (default `false`). On a page
+      whose renderer crashed it returns `{:error, :target_crashed}` from the lazy
+      `Network.enable`, before navigating: recover with a plain `navigate/3` first.
     * `:timeout` — overall ceiling in ms (default 30_000); spans the lazy `Network.enable`,
       the event subscription, the navigation, and the readiness/capture wait
   """
@@ -295,7 +307,7 @@ defmodule CDPEx.Page do
   # url}} | {:error, reason}. No before/after drain is needed — the helper's mailbox starts
   # empty and dies with it.
   defp run_capture(page, url, milestone, deadline) do
-    methods = watched(page, [@lifecycle_method, @response_received])
+    methods = watched(page, [@target_crashed, @lifecycle_method, @response_received])
 
     case subscribe_each(page.conn, methods, remaining(deadline), page.session_id) do
       :ok ->
@@ -364,6 +376,9 @@ defmodule CDPEx.Page do
       {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _parent} ->
         {:down, {:session_closed, sid}}
 
+      {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+        {:down, :target_crashed}
+
       {:cdp_event, ^conn, _method, _params, _other_sid} ->
         # Another session's event, or (with milestone nil) a lifecycle we don't wait on.
         await_capture(page, milestone, ref, deadline, nav, captured)
@@ -381,6 +396,9 @@ defmodule CDPEx.Page do
 
           {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _} ->
             {:down, {:session_closed, sid}}
+
+          {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+            {:down, :target_crashed}
         after
           0 -> {:ok, captured}
         end
@@ -492,7 +510,7 @@ defmodule CDPEx.Page do
       :ok ->
         drain_events(page.conn, @lifecycle_method)
         ref = Process.monitor(page.conn)
-        watch = watch_detach(page, deadline)
+        watch = watch_target(page, deadline)
         await = &await_lifecycle(page, name, {ref, watch_tag(watch)}, deadline, &1)
 
         try do
@@ -510,10 +528,21 @@ defmodule CDPEx.Page do
     end
   end
 
-  # With nothing to send, a wait on a session that detached before the watcher
-  # subscribed would only time out: one round trip after subscribing surfaces Chrome's
-  # "session not found" as {:session_closed, sid}. Any other answer, or none within
-  # @probe_timeout (an endpoint that drops the call), means carry on.
+  # With nothing to send, a wait on a renderer that crashed before the watcher
+  # subscribed would only time out, so the connection is asked first; the watcher sees
+  # a later crash.
+  defp probe_target(page, deadline) do
+    timeout = min(remaining(deadline), @probe_timeout)
+
+    if Connection.crashed?(page.conn, page.session_id, timeout),
+      do: {:error, :target_crashed},
+      else: probe_session(page, deadline)
+  end
+
+  # Likewise a session that detached before the watcher subscribed: one round trip
+  # after subscribing surfaces Chrome's "session not found" as {:session_closed, sid}.
+  # Any other answer, or none within @probe_timeout (an endpoint that drops the call),
+  # means carry on.
   defp probe_session(%__MODULE__{session_id: nil}, _deadline), do: :ok
 
   defp probe_session(page, deadline) do
@@ -532,26 +561,26 @@ defmodule CDPEx.Page do
   defp watched(%__MODULE__{session_id: nil}, methods), do: methods
   defp watched(_page, methods), do: [@target_detached | methods]
 
-  # The caller-run wait can't subscribe to the detach itself: unsubscribing would drop
-  # a subscription the caller holds on that browser-wide method, and the drain would
-  # eat its queued events. A monitored watcher subscribes instead and sends
-  # `{tag, {:session_closed, sid}}`; Connection prunes its subscription when it exits.
-  # Returns `{pid, monitor, tag}`, or nil for a dedicated page or a failed subscribe:
-  # it is bounded by the wait's own deadline, so a failure means either that deadline
-  # is spent or the connection is dead, which the wait reports by itself.
-  defp watch_detach(%__MODULE__{session_id: nil}, _deadline), do: nil
-
-  defp watch_detach(%__MODULE__{conn: conn, session_id: sid} = page, deadline) do
+  # The caller-run wait can't subscribe to the detach or the crash itself: unsubscribing
+  # would drop a subscription the caller holds on that method, and the drain would eat
+  # its queued events. A monitored watcher subscribes instead and sends
+  # `{tag, {:session_closed, sid}}` (a `:session` page's detach) or
+  # `{tag, :target_crashed}` (no milestone comes from a crashed renderer); Connection
+  # prunes its subscriptions when it exits. Returns `{pid, monitor, tag}`, or nil for
+  # a failed subscribe: it is bounded by the wait's own deadline, so a failure means
+  # either that deadline is spent or the connection is dead, which the wait reports
+  # by itself.
+  defp watch_target(%__MODULE__{conn: conn, session_id: sid} = page, deadline) do
     parent = self()
     tag = make_ref()
 
     {pid, mon} =
       spawn_monitor(fn ->
-        ProcessLabel.set({:cdp_page_helper, :detach_watch, page.target_id})
+        ProcessLabel.set({:cdp_page_helper, :target_watch, page.target_id})
         parent_mon = Process.monitor(parent)
 
-        case subscribe_each(conn, [@target_detached], remaining(deadline), sid) do
-          :ok -> report_detach(conn, sid, {parent, parent_mon}, tag)
+        case subscribe_each(conn, watched(page, [@target_crashed]), remaining(deadline), sid) do
+          :ok -> report_target(conn, sid, {parent, parent_mon}, tag)
           {:error, _reason} -> :ok
         end
       end)
@@ -562,12 +591,16 @@ defmodule CDPEx.Page do
     end
   end
 
-  defp report_detach(conn, sid, {parent, parent_mon}, tag) do
+  defp report_target(conn, sid, {parent, parent_mon}, tag) do
     send(parent, {tag, :watching})
 
     receive do
-      {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _parent} ->
+      {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _parent}
+      when is_binary(sid) ->
         send(parent, {tag, {:session_closed, sid}})
+
+      {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+        send(parent, {tag, :target_crashed})
 
       {:DOWN, ^parent_mon, :process, ^parent, _reason} ->
         :ok
@@ -592,7 +625,7 @@ defmodule CDPEx.Page do
     end
   end
 
-  # A tag no message carries, so a dedicated page's wait never matches the clause.
+  # A tag no message carries, so without a watcher the wait never matches the clause.
   defp watch_tag(nil), do: make_ref()
   defp watch_tag({_pid, _mon, tag}), do: tag
 
@@ -616,7 +649,7 @@ defmodule CDPEx.Page do
           {_, nav} -> await_lifecycle(page, name, mons, deadline, nav)
         end
 
-      {^tag, {:session_closed, _sid} = reason} ->
+      {^tag, reason} ->
         {:down, reason}
 
       {:cdp_event, ^conn, @lifecycle_method, _params, _session_id} ->
@@ -630,7 +663,7 @@ defmodule CDPEx.Page do
         # but lost the race to `after`. Prefer it over a misleading timeout.
         receive do
           {:DOWN, ^ref, :process, ^conn, reason} -> {:down, reason}
-          {^tag, {:session_closed, _sid} = reason} -> {:down, reason}
+          {^tag, reason} -> {:down, reason}
         after
           0 -> :timeout
         end
@@ -638,6 +671,7 @@ defmodule CDPEx.Page do
   end
 
   defp down_reason({:session_closed, _sid} = reason), do: reason
+  defp down_reason(:target_crashed), do: :target_crashed
   defp down_reason({:shutdown, {:ws_closed, reason}}), do: {:ws_closed, reason}
   defp down_reason(_), do: :noproc
 
@@ -683,7 +717,7 @@ defmodule CDPEx.Page do
     name = lifecycle_name(wait_until)
     deadline = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, @navigate_timeout)
 
-    case subscribe_then_await(page, name, deadline, fn -> probe_session(page, deadline) end) do
+    case subscribe_then_await(page, name, deadline, fn -> probe_target(page, deadline) end) do
       :reached -> :ok
       :timeout -> {:error, :timeout}
       {:down, reason} -> {:error, down_reason(reason)}
@@ -826,8 +860,9 @@ defmodule CDPEx.Page do
   transient CDP error (e.g. the execution context is rebuilding mid-navigation)
   keeps polling; a thrown JS exception is fatal so a bad selector doesn't hide as
   a perpetual no-match, and so is a closed page (`:noproc`, or
-  `{:session_closed, _}` on a `:session` page). Options: `:timeout` (default
-  5_000), `:interval` (poll interval ms, default 100).
+  `{:session_closed, _}` on a `:session` page) or a crashed renderer
+  (`:target_crashed`). Options: `:timeout` (default 5_000), `:interval` (poll
+  interval ms, default 100).
   """
   @spec wait_for_selector(t(), String.t(), keyword()) :: :ok | {:error, term()}
   def wait_for_selector(%__MODULE__{} = page, css, opts \\ []) when is_binary(css) do
@@ -842,9 +877,10 @@ defmodule CDPEx.Page do
   error occurs. A transient CDP error (e.g. the execution context is rebuilding
   mid-navigation) keeps polling; a non-transient one is fatal — including
   `{:error, {:evaluate_exception, _}}` when the expression itself throws, a
-  dropped connection, and a closed page (`:noproc`, or `{:session_closed, _}` on a
-  `:session` page, whose detach Chrome reports as "session not found"). This is
-  the shared error taxonomy behind `wait_for_selector/3`.
+  dropped connection, a closed page (`:noproc`, or `{:session_closed, _}` on a
+  `:session` page, whose detach Chrome reports as "session not found"), and a
+  crashed renderer (`:target_crashed`). This is the shared error taxonomy behind
+  `wait_for_selector/3`.
   Options: `:timeout` (default 5_000), `:interval` (poll interval ms, default 100).
   """
   @spec wait_for_function(t(), String.t(), keyword()) :: :ok | {:error, term()}
@@ -955,8 +991,9 @@ defmodule CDPEx.Page do
   @doc """
   Clicks the first element matching `css` with a real, trusted mouse event.
 
-  Scrolls the element into view, then dispatches `Input.dispatchMouseEvent`
-  `mousePressed`/`mouseReleased` at its center, so `event.isTrusted` is `true`.
+  Scrolls the element into view (instantly, even under CSS `scroll-behavior: smooth`),
+  then dispatches `Input.dispatchMouseEvent` `mousePressed`/`mouseReleased` at its
+  center, so `event.isTrusted` is `true`.
 
   The click is dispatched at the element's center but is **not** verified against
   what is actually on top — if an overlay covers the center, the overlay receives
@@ -1302,13 +1339,28 @@ defmodule CDPEx.Page do
 
   defp synthetic_phase(_reason), do: :dispatch
 
+  # Centres `el` unless it is wholly in view (also of every clipping ancestor), as
+  # scrollIntoViewIfNeeded() did, but instantly: that and a default scrollIntoView()
+  # follow CSS `scroll-behavior: smooth`, so the box read right after would still be
+  # the off-screen one and the click would land on nothing.
+  @scroll_into_view """
+  var vr = el.getBoundingClientRect();
+      var hidden = vr.top < 0 || vr.left < 0 || vr.bottom > window.innerHeight || vr.right > window.innerWidth;
+      for (var sp = el.parentElement; sp && !hidden; sp = sp.parentElement) {
+        var ss = getComputedStyle(sp);
+        if (ss.overflowX === "visible" && ss.overflowY === "visible") { continue; }
+        var pr = sp.getBoundingClientRect();
+        hidden = vr.top < pr.top || vr.left < pr.left || vr.bottom > pr.bottom || vr.right > pr.right;
+      }
+      if (hidden) { el.scrollIntoView({block: "center", inline: "center", behavior: "instant"}); }\
+  """
+
   defp trusted_click(page, locator, not_found, label, opts) do
     js = """
     (function () {
       var el = #{locator};
       if (!el) { return {found: false}; }
-      if (el.scrollIntoViewIfNeeded) { el.scrollIntoViewIfNeeded(); }
-      else { el.scrollIntoView({block: "center", inline: "center"}); }
+      #{@scroll_into_view}
       var r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) { return {found: true, clickable: false}; }
       return {found: true, clickable: true, x: r.left + r.width / 2, y: r.top + r.height / 2};
@@ -1762,7 +1814,7 @@ defmodule CDPEx.Page do
   # the helper's subscriptions are pruned by Connection on its :DOWN and its idle-tick timers
   # die with it (an enable failure likewise just exits the helper and is auto-pruned).
   defp run_network_idle(page, idle_time, max_inflight, deadline) do
-    methods = watched(page, @idle_events)
+    methods = watched(page, [@target_crashed | @idle_events])
 
     with :ok <- subscribe_each(page.conn, methods, remaining(deadline), page.session_id),
          :ok <- enable_network_within(page, deadline) do
@@ -1832,6 +1884,10 @@ defmodule CDPEx.Page do
         _ = disarm_idle(idle)
         {:down, {:session_closed, sid}}
 
+      {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+        _ = disarm_idle(idle)
+        {:down, :target_crashed}
+
       {:cdp_event, ^conn, _method, _params, _other_sid} ->
         # Another session's event on a shared :session connection — ignore.
         await_network_idle(ctx, inflight, idle)
@@ -1858,6 +1914,10 @@ defmodule CDPEx.Page do
           {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _parent} ->
             _ = disarm_idle(idle)
             {:down, {:session_closed, sid}}
+
+          {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+            _ = disarm_idle(idle)
+            {:down, :target_crashed}
         after
           0 ->
             _ = disarm_idle(idle)
