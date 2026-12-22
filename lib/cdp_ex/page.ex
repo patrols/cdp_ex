@@ -14,11 +14,12 @@ defmodule CDPEx.Page do
   `{:error, {:session_closed, session_id}}` instead.
 
   If the page's renderer crashes (out of memory, `chrome://crash`), the calls in
-  flight on it, a `navigate/3` or `wait_for_navigation/2` waiting on it included,
-  return `{:error, :target_crashed}` at once, and so does every later call until
-  the page is navigated again: `navigate/3` (without `response: true`, whose
-  `Network.enable` needs the crashed renderer) brings up a new renderer, and the
-  page works as before. Closing it and opening a fresh one works too.
+  flight on it, a `navigate/3`, `wait_for_navigation/2` or `wait_for_network_idle/2`
+  waiting on it included, return `{:error, :target_crashed}` at once, and so does
+  every later call or wait until the page is navigated again: `navigate/3` (without
+  `response: true`, whose `Network.enable` needs the crashed renderer) brings up a
+  new renderer, and the page works as before. Closing it and opening a fresh one
+  works too.
 
   ## Operations
 
@@ -524,10 +525,21 @@ defmodule CDPEx.Page do
     end
   end
 
-  # With nothing to send, a wait on a session that detached before the watcher
-  # subscribed would only time out: one round trip after subscribing surfaces Chrome's
-  # "session not found" as {:session_closed, sid}. Any other answer, or none within
-  # @probe_timeout (an endpoint that drops the call), means carry on.
+  # With nothing to send, a wait on a renderer that crashed before the watcher
+  # subscribed would only time out, so the connection is asked first; the watcher sees
+  # a later crash.
+  defp probe_target(page, deadline) do
+    timeout = min(remaining(deadline), @probe_timeout)
+
+    if Connection.crashed?(page.conn, page.session_id, timeout),
+      do: {:error, :target_crashed},
+      else: probe_session(page, deadline)
+  end
+
+  # Likewise a session that detached before the watcher subscribed: one round trip
+  # after subscribing surfaces Chrome's "session not found" as {:session_closed, sid}.
+  # Any other answer, or none within @probe_timeout (an endpoint that drops the call),
+  # means carry on.
   defp probe_session(%__MODULE__{session_id: nil}, _deadline), do: :ok
 
   defp probe_session(page, deadline) do
@@ -535,6 +547,7 @@ defmodule CDPEx.Page do
 
     case do_call(page, "Target.getTargetInfo", %{}, timeout) do
       {:error, {:session_closed, _sid}} = error -> error
+      {:error, :target_crashed} = error -> error
       _answered -> :ok
     end
   end
@@ -702,7 +715,7 @@ defmodule CDPEx.Page do
     name = lifecycle_name(wait_until)
     deadline = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, @navigate_timeout)
 
-    case subscribe_then_await(page, name, deadline, fn -> probe_session(page, deadline) end) do
+    case subscribe_then_await(page, name, deadline, fn -> probe_target(page, deadline) end) do
       :reached -> :ok
       :timeout -> {:error, :timeout}
       {:down, reason} -> {:error, down_reason(reason)}
@@ -1797,7 +1810,7 @@ defmodule CDPEx.Page do
   # the helper's subscriptions are pruned by Connection on its :DOWN and its idle-tick timers
   # die with it (an enable failure likewise just exits the helper and is auto-pruned).
   defp run_network_idle(page, idle_time, max_inflight, deadline) do
-    methods = watched(page, @idle_events)
+    methods = watched(page, [@target_crashed | @idle_events])
 
     with :ok <- subscribe_each(page.conn, methods, remaining(deadline), page.session_id),
          :ok <- enable_network_within(page, deadline) do
@@ -1867,6 +1880,10 @@ defmodule CDPEx.Page do
         _ = disarm_idle(idle)
         {:down, {:session_closed, sid}}
 
+      {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+        _ = disarm_idle(idle)
+        {:down, :target_crashed}
+
       {:cdp_event, ^conn, _method, _params, _other_sid} ->
         # Another session's event on a shared :session connection — ignore.
         await_network_idle(ctx, inflight, idle)
@@ -1893,6 +1910,10 @@ defmodule CDPEx.Page do
           {:cdp_event, ^conn, @target_detached, %{"sessionId" => ^sid}, _parent} ->
             _ = disarm_idle(idle)
             {:down, {:session_closed, sid}}
+
+          {:cdp_event, ^conn, @target_crashed, _params, ^sid} ->
+            _ = disarm_idle(idle)
+            {:down, :target_crashed}
         after
           0 ->
             _ = disarm_idle(idle)

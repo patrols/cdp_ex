@@ -175,6 +175,28 @@ defmodule CDPEx.PageTest do
       assert :ok = Page.wait_for_navigation(page, wait_until: :none)
     end
 
+    test "on a page whose renderer already crashed returns :target_crashed at once", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      for sid <- [nil, "S"] do
+        page = %{page | session_id: sid}
+
+        crash_frame =
+          Jason.encode!(%{method: "Inspector.targetCrashed", sessionId: sid, params: %{}})
+
+        FakeCDP.send_text(fake, crash_frame)
+        assert eventually(fn -> Connection.crashed?(conn, sid, 1_000) end)
+
+        {elapsed_us, result} =
+          :timer.tc(fn -> Page.wait_for_navigation(page, wait_until: :load, timeout: 1_500) end)
+
+        assert result == {:error, :target_crashed}
+        assert elapsed_us < 500_000
+      end
+    end
+
     test "raises on an unknown :wait_until value", %{page: page} do
       assert_raise ArgumentError, ~r/invalid :wait_until :bogus/, fn ->
         Page.wait_for_navigation(page, wait_until: :bogus)
@@ -2292,6 +2314,19 @@ defmodule CDPEx.PageTest do
 
       assert subscriber_count(conn, "Target.detachedFromTarget") == 0
       assert :ok = Task.await(task, 2_000)
+    end
+
+    test "a renderer crash mid-wait returns :target_crashed, not idle or :timeout", %{
+      page: page,
+      conn: conn,
+      fake: fake
+    } do
+      task =
+        Task.async(fn -> Page.wait_for_network_idle(page, idle_time: 5_000, timeout: 6_000) end)
+
+      enable_network_idle(fake, conn)
+      FakeCDP.send_text(fake, ~s({"method":"Inspector.targetCrashed","params":{}}))
+      assert {:error, :target_crashed} = Task.await(task, 1_000)
     end
 
     test "resolves when nothing is in flight from the call onward", %{page: page, fake: fake} do

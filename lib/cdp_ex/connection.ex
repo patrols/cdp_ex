@@ -34,7 +34,7 @@ defmodule CDPEx.Connection do
   # doesn't know, so on a call that carried one it means that session has detached.
   @session_not_found -32_001
   # The calls that bring a crashed renderer back (see handle_call/3).
-  @recovering_methods ["Page.navigate", "Page.reload"]
+  @recovering_methods ["Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"]
 
   defstruct [
     :conn,
@@ -54,7 +54,7 @@ defmodule CDPEx.Connection do
     monitors: %{},
     waiters: [],
     # Session ids (nil on a page's own connection) whose renderer crashed and that
-    # have not been navigated since (see fail_crashed_session/3).
+    # have not been navigated since (see fail_crashed_session/3 and crash_gated?/3).
     crashed: %{},
     ws_send_error: nil
   ]
@@ -109,8 +109,10 @@ defmodule CDPEx.Connection do
 
   When Chrome reports `Inspector.targetCrashed` for a session (or, on a page's own
   connection, for the page), its calls in flight and its `await_event/4` waiters
-  return `{:error, :target_crashed}`, and so does every later call on it except
-  `Page.navigate` and `Page.reload`, which bring up a new renderer and end that state.
+  return `{:error, :target_crashed}`, and so does every later call on it, unsent,
+  until a `Page.navigate`, `Page.reload` or `Page.navigateToHistoryEntry` succeeds
+  and so brings up a new renderer. Those three, and `Target.*` calls (answered by the
+  browser, not the renderer), are still sent while it is crashed.
   """
   @spec call(GenServer.server(), String.t(), map(), timeout(), keyword()) ::
           {:ok, map()} | {:error, call_error()}
@@ -179,6 +181,18 @@ defmodule CDPEx.Connection do
     :exit, {reason, {GenServer, :call, _}} when reason != :calling_self -> :ok
   end
 
+  # Whether the session's renderer (`nil`: a page's own connection's) is known to have
+  # crashed and not been navigated since, asked without sending anything to Chrome.
+  # A connection that doesn't answer within `timeout` counts as not crashed: the caller
+  # finds out about a dead one by itself.
+  @doc false
+  @spec crashed?(GenServer.server(), String.t() | nil, timeout()) :: boolean()
+  def crashed?(conn, session_id, timeout) do
+    GenServer.call(conn, {:crashed?, session_id}, timeout)
+  catch
+    :exit, {reason, {GenServer, :call, _}} when reason != :calling_self -> false
+  end
+
   @doc """
   Blocks until an event for which `matcher.(params)` returns true, or `timeout`.
 
@@ -192,7 +206,8 @@ defmodule CDPEx.Connection do
   a waiter returns `{:error, {:session_closed, sid}}` if the session detaches while
   it waits; one registered after the detach has nothing to end it and times out
   (a `call/5` on the session first will tell you it is gone). A waiter whose
-  renderer crashes returns `{:error, :target_crashed}` (see `call/5`).
+  renderer crashes, or is registered while it is crashed, returns
+  `{:error, :target_crashed}` (see `call/5`).
 
   Keep `matcher` fast and side-effect-free: it runs inside the connection process
   for each candidate event, so a slow or blocking matcher stalls the socket — and,
@@ -368,22 +383,21 @@ defmodule CDPEx.Connection do
   end
 
   @impl true
-  # Chrome queues a call to a crashed renderer until a new document replaces it, so it
-  # would only time out: fail it at once, except a navigation, which brings it back.
-  def handle_call({:cdp_call, method, _params, _timeout, session_id}, _from, state)
-      when method not in @recovering_methods and is_map_key(state.crashed, session_id) do
-    {:reply, {:error, :target_crashed}, state}
-  end
-
   def handle_call({:cdp_call, method, params, timeout, session_id}, from, state) do
     id = state.next_id
-    state = %{state | crashed: Map.delete(state.crashed, session_id)}
 
-    case encode(method, params, id, session_id) do
-      {:ok, payload} -> send_call(payload, method, timeout, session_id, from, state)
-      {:error, reason} -> {:reply, {:error, {:invalid_args, reason}}, state}
+    if crash_gated?(state, method, session_id) do
+      {:reply, {:error, :target_crashed}, state}
+    else
+      case encode(method, params, id, session_id) do
+        {:ok, payload} -> send_call(payload, method, timeout, session_id, from, state)
+        {:error, reason} -> {:reply, {:error, {:invalid_args, reason}}, state}
+      end
     end
   end
+
+  def handle_call({:crashed?, session_id}, _from, state),
+    do: {:reply, is_map_key(state.crashed, session_id), state}
 
   def handle_call({:subscribe, :all, session_id, pid}, _from, state) do
     state = monitor_subscriber(state, pid)
@@ -415,9 +429,22 @@ defmodule CDPEx.Connection do
     {:reply, :ok, demonitor_if_orphaned(state, pid)}
   end
 
+  # A crashed renderer sends no event until it is navigated, so such a waiter would
+  # only time out.
+  def handle_call({:await_event, _matcher, _timeout, session_id}, _from, state)
+      when is_map_key(state.crashed, session_id) do
+    {:reply, {:error, :target_crashed}, state}
+  end
+
   def handle_call({:await_event, matcher, timeout, session_id}, from, state) do
     timer = arm_timeout({:waiter_timeout, from}, timeout)
     {:noreply, %{state | waiters: [{matcher, session_id, from, timer} | state.waiters]}}
+  end
+
+  def handle_call({:await_event_async, _matcher, _timeout, session_id, ref}, _from, state)
+      when is_map_key(state.crashed, session_id) do
+    reply_waiter({:async, ref}, {:error, :target_crashed})
+    {:reply, :ok, state}
   end
 
   def handle_call({:await_event_async, matcher, timeout, session_id, ref}, _from, state) do
@@ -578,9 +605,27 @@ defmodule CDPEx.Connection do
       {{from, method, timer, session_id}, pending} ->
         cancel_timer(timer)
         GenServer.reply(from, normalize_reply(result, method, session_id))
-        %{state | pending: pending}
+        recovered(%{state | pending: pending}, method, session_id, result)
     end
   end
+
+  # Chrome queues a call to a crashed renderer until a new document replaces it, so it
+  # would only time out: it fails at once. Target.* is answered by the browser itself,
+  # and a navigation is what brings the renderer back. Other domains may answer too
+  # (Network.getCookies does), but which do is Chrome's internals; Runtime, DOM and
+  # Input hang, so the gate stays closed by default.
+  defp crash_gated?(state, method, session_id) do
+    is_map_key(state.crashed, session_id) and method not in @recovering_methods and
+      not String.starts_with?(method, "Target.")
+  end
+
+  # Only a navigation Chrome accepted brings up a new renderer; one it rejected (an
+  # invalid URL, an errorText) leaves the crashed one in place.
+  defp recovered(state, method, session_id, {:ok, result})
+       when method in @recovering_methods and not is_map_key(result, "errorText"),
+       do: %{state | crashed: Map.delete(state.crashed, session_id)}
+
+  defp recovered(state, _method, _session_id, _result), do: state
 
   defp normalize_reply({:ok, result}, _method, _session_id), do: {:ok, result}
 

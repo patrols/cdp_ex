@@ -491,7 +491,7 @@ defmodule CDPEx.IntegrationTest do
     } do
       {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
 
-      assert {:ok, "Concert �"} =
+      assert {:ok, "Concert \uFFFD"} =
                Page.evaluate(
                  page,
                  "document.getElementById('greeting').textContent = 'Concert \\u{1F3B8} live'.slice(0, 9)",
@@ -500,7 +500,7 @@ defmodule CDPEx.IntegrationTest do
 
       {elapsed_us, result} = :timer.tc(fn -> Page.html(page, timeout: 5_000) end)
       assert {:ok, html} = result
-      assert html =~ "Concert �<"
+      assert html =~ "Concert \uFFFD<"
       assert elapsed_us < 2_000_000
     end
 
@@ -1757,6 +1757,39 @@ defmodule CDPEx.IntegrationTest do
 
         assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
         assert {:ok, 2} = Page.evaluate(page, "1 + 1")
+      end
+
+      test "waits started after or during a crash return :target_crashed (#{transport})", %{
+        fixture: fixture
+      } do
+        {:ok, browser} = CDPEx.launch()
+        on_exit(fn -> stop_quietly(browser) end)
+        {:ok, page} = CDPEx.new_page(browser, transport: unquote(transport))
+        assert {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+        idle =
+          Task.async(fn ->
+            :timer.tc(fn -> Page.wait_for_network_idle(page, idle_time: 8_000, timeout: 10_000) end)
+          end)
+
+        Process.sleep(500)
+        crash(page)
+        assert {elapsed_us, {:error, :target_crashed}} = Task.await(idle, 12_000)
+        assert elapsed_us < 5_000_000
+
+        for wait <- [
+              &Page.wait_for_navigation(&1, wait_until: :load, timeout: 3_000),
+              &Page.wait_for_network_idle(&1, idle_time: 2_500, timeout: 3_000)
+            ] do
+          {elapsed_us, result} = :timer.tc(fn -> wait.(page) end)
+          assert result == {:error, :target_crashed}
+          assert elapsed_us < 1_000_000
+        end
+
+        assert {:ok, %{"targetInfo" => _}} =
+                 Connection.call(page.conn, "Target.getTargetInfo", %{}, 5_000,
+                   session_id: page.session_id
+                 )
       end
 
       test "navigate/3 cut by a crash returns :target_crashed, not {:ok, page} at the timeout (#{transport})",
