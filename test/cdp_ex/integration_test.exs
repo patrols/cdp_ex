@@ -485,6 +485,25 @@ defmodule CDPEx.IntegrationTest do
       assert html =~ "CDPEx Fixture" or html =~ "greeting"
     end
 
+    test "a reply holding a lone UTF-16 surrogate arrives instead of timing out", %{
+      page: page,
+      fixture: fixture
+    } do
+      {:ok, _} = Page.navigate(page, fixture, wait_until: :load)
+
+      assert {:ok, "Concert �"} =
+               Page.evaluate(
+                 page,
+                 "document.getElementById('greeting').textContent = 'Concert \\u{1F3B8} live'.slice(0, 9)",
+                 timeout: 5_000
+               )
+
+      {elapsed_us, result} = :timer.tc(fn -> Page.html(page, timeout: 5_000) end)
+      assert {:ok, html} = result
+      assert html =~ "Concert �<"
+      assert elapsed_us < 2_000_000
+    end
+
     test "navigate/3 with wait_until: :load resolves (race-free) on a fast page", %{
       page: page,
       fixture: fixture
