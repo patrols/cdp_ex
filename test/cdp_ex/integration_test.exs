@@ -1371,6 +1371,28 @@ defmodule CDPEx.IntegrationTest do
       refute_secrets(log, [user, pass])
     end
 
+    test "proxy credentials: a Pool's browsers navigate through the proxy, its state omits them" do
+      user = "leak-pool-user"
+      pass = "leak-pool-s3cret"
+      {:ok, %{port: proxy_port}} = ProxyAuthServer.start(username: user, password: pass)
+      proxy = "http://#{user}:#{pass}@127.0.0.1:#{proxy_port}"
+      {:ok, pool} = Pool.start_link(size: 1, launch_opts: [proxy: proxy])
+      on_exit(fn -> stop_pool_quietly(pool) end)
+
+      assert {:ok, "Proxied"} =
+               Pool.with_page(
+                 pool,
+                 fn page ->
+                   {:ok, _} = Page.navigate(page, "http://proxied.test/")
+                   Page.text(page, "#greeting")
+                 end,
+                 checkout_timeout: 30_000
+               )
+
+      refute_secrets(:sys.get_status(pool), [user, pass])
+      refute_secrets(:sys.get_state(pool), [user, pass])
+    end
+
     # An unhandled call crashes the GenServer, so its state lands in the crash report.
     defp crash(pid) do
       ref = Process.monitor(pid)

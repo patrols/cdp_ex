@@ -388,10 +388,10 @@ defmodule CDPEx.Connection do
     end
   end
 
-  # A Fetch.continueWithAuth call carries the login in its params, and a crash report
-  # prints the request being handled (gen_server passes it unwrapped, without the
-  # :"$gen_call" envelope). GenServer declares format_status/1 only from Elixir 1.17 on
-  # (OTP 25+ calls it either way).
+  # A crash report prints the request being handled (unwrapped, no :"$gen_call"), and a
+  # Fetch.continueWithAuth one carries the login. Needs OTP 25+, and covers only that
+  # request, not one still queued in the mailbox (shown by SASL reports, if enabled).
+  # GenServer declares format_status/1 only from Elixir 1.17.
   if {:format_status, 1} in GenServer.behaviour_info(:callbacks), do: @impl(true)
   @doc false
   def format_status(
