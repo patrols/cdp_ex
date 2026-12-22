@@ -61,7 +61,7 @@ defmodule CDPExTest do
       {:invalid_source, :bogus},
       {:invalid_error_reason, :bogus},
       {:invalid_transport, :bogus},
-      {:invalid_proxy, {:malformed_url, "nope"}},
+      {:invalid_proxy, {:malformed_url, :redacted}},
       {:unsupported_transport, :session},
       {:unsupported_with_connect, :proxy},
       {:invalid_response_body, "not-base64"},

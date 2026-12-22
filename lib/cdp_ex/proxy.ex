@@ -70,7 +70,9 @@ defmodule CDPEx.Proxy do
          %{server: "#{scheme}://#{host_for_server(host)}:#{port}", username: user, password: pass}}
 
       _ ->
-        {:error, {:invalid_proxy, {:malformed_url, redact(url)}}}
+        # Never echo the URL: a malformed one can hold its password anywhere, and this
+        # error surfaces from launch/1 and its telemetry, which callers routinely log.
+        {:error, {:invalid_proxy, {:malformed_url, :redacted}}}
     end
   end
 
@@ -102,13 +104,6 @@ defmodule CDPEx.Proxy do
   defp type_tag(_value), do: :other
 
   defp scheme(opts), do: Map.get(opts, :scheme, "http")
-
-  # Strip any "user:pass@" userinfo so a credentialed proxy URL never lands in an error
-  # term (these surface from launch/1 and callers routinely log them). Up to the LAST
-  # "@", with or without a "scheme://": the URL is malformed, so it can't be trusted to
-  # have its userinfo where URI would look for it.
-  defp redact(url) when is_binary(url),
-    do: String.replace(url, ~r{^([a-zA-Z][a-zA-Z0-9+.-]*://|//)?.*@}s, "\\1***@")
 
   # URI strips the brackets from an IPv6 literal (host: "::1"); re-wrap so the rebuilt
   # `host:port` stays unambiguous for Chrome (`[::1]:8080`, not `::1:8080`).
